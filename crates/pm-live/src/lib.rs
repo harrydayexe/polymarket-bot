@@ -19,6 +19,7 @@
 //! | [engine_log] | Hourly JSONL log of every envelope, compressed when the hour closes |
 //! | [sink] | Where persisted rows go: always to a JSONL file |
 //! | [db] | Postgres: the writer, the pending marks a restart picks up, the importer |
+//! | [replay] | Replaying a recorded run and comparing the rows |
 //! | [runtime] | Wiring, the engine loop, the action executor and shutdown |
 
 pub mod action;
@@ -30,6 +31,7 @@ pub mod engine_log;
 pub mod event;
 pub mod ids;
 pub mod ingest;
+pub mod replay;
 pub mod runtime;
 pub mod sink;
 pub mod variants;

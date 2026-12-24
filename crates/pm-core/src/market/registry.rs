@@ -46,6 +46,8 @@ pub struct PlannedChanges {
     pub update: Vec<MarketUpdate>,
     /// Qualifying markets in the listing, for the next sanity check.
     accepted_count: u64,
+    /// Markets asked for with [Registry::take_back] that Gamma has now answered about.
+    answered: Vec<ConditionId>,
 }
 
 #[derive(Debug)]
@@ -79,6 +81,8 @@ pub struct Registry {
     recently_removed: HashMap<ConditionId, DateTime<Utc>>,
     /// `market_resolved` notices for markets that were not tracked when they arrived.
     pending_resolved: HashMap<ConditionId, DateTime<Utc>>,
+    /// Markets to track again although they may no longer qualify ([Registry::take_back]).
+    wanted: HashSet<ConditionId>,
     last_accepted_count: u64,
     last_success_at: Option<DateTime<Utc>>,
     /// Listings rejected by the sanity check since the last one accepted.
@@ -92,10 +96,17 @@ impl Registry {
             markets: HashMap::new(),
             recently_removed: HashMap::new(),
             pending_resolved: HashMap::new(),
+            wanted: HashSet::new(),
             last_accepted_count: 0,
             last_success_at: None,
             rejections: 0,
         }
+    }
+
+    /// Asks for markets an earlier process tracked: they join if they are still open, whatever
+    /// their liquidity now, as they would have stayed had it not stopped.
+    pub fn take_back(&mut self, ids: impl IntoIterator<Item = ConditionId>) {
+        self.wanted.extend(ids);
     }
 
     /// The tracked market with this condition id, if any.
@@ -206,12 +217,18 @@ impl Registry {
         Ok(qualifying)
     }
 
-    /// Tracked markets absent from `listing`. They may have closed or dropped below the liquidity
-    /// floor, so Gamma has to be asked about them directly.
+    /// Tracked markets, and those to [take back](Self::take_back), absent from `listing`. They may
+    /// have closed or dropped below the liquidity floor, so Gamma has to be asked about them
+    /// directly.
     pub fn missing_from(&self, listing: &[MarketInfo]) -> Vec<ConditionId> {
         let listed: HashSet<&ConditionId> = listing.iter().map(|m| &m.condition_id).collect();
         self.markets
             .keys()
+            .chain(
+                self.wanted
+                    .iter()
+                    .filter(|id| !self.markets.contains_key(*id)),
+            )
             .filter(|id| !listed.contains(id))
             .cloned()
             .collect()
@@ -247,14 +264,15 @@ impl Registry {
         if missing > 0 {
             tracing::warn!(missing, "tracked markets not found on Gamma, keeping them");
         }
+        plan.answered = self.wanted.intersection(&seen).cloned().collect();
 
         plan
     }
 
     fn plan_add(&self, info: MarketInfo, now: DateTime<Utc>) -> Option<TrackedMarket> {
-        if self.recently_removed.contains_key(&info.condition_id)
-            || !qualifies(&info, &self.config.selection)
-        {
+        let joins = qualifies(&info, &self.config.selection)
+            || (self.wanted.contains(&info.condition_id) && !info.closed);
+        if self.recently_removed.contains_key(&info.condition_id) || !joins {
             return None;
         }
 
@@ -314,6 +332,9 @@ impl Registry {
         self.last_accepted_count = plan.accepted_count;
         self.last_success_at = Some(now);
         self.rejections = 0;
+        for id in &plan.answered {
+            self.wanted.remove(id);
+        }
 
         let mut applied = AppliedChanges::default();
 
@@ -409,6 +430,39 @@ mod tests {
 
     fn ids(map: &HashMap<ConditionId, MarketTokens>) -> HashSet<ConditionId> {
         map.keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_market_taken_back_joins_whatever_its_liquidity_if_it_is_open() {
+        let mut registry = registry();
+        let poor = |n| market(n, json!({"liquidityNum": 1}));
+        registry.take_back([id(1), id(2), id(3)]);
+        let mut missing = registry.missing_from(&[market(4, json!({}))]);
+        missing.sort();
+        assert_eq!(missing, [id(1), id(2), id(3)]);
+
+        // One is open, one closed, and Gamma says nothing of the third. Another market below
+        // the floor stays out.
+        let closed = market(2, json!({"closed": true}));
+        let applied = cycle(
+            &mut registry,
+            vec![market(4, json!({})), poor(5)],
+            vec![poor(1), closed],
+            t0(),
+        );
+        assert_eq!(ids(&applied.tokens.added), HashSet::from([id(1), id(4)]));
+        // It stays, and only the one without an answer is asked about again.
+        let mut missing = registry.missing_from(&[market(4, json!({}))]);
+        missing.sort();
+        assert_eq!(missing, [id(1), id(3)]);
+        let applied = cycle(
+            &mut registry,
+            vec![market(4, json!({}))],
+            vec![poor(1), poor(3)],
+            t0() + hours(1),
+        );
+        assert_eq!(ids(&applied.tokens.added), HashSet::from([id(3)]));
+        assert!(applied.tokens.removed.is_empty());
     }
 
     #[test]

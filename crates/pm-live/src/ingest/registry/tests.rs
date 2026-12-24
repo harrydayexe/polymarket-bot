@@ -417,3 +417,48 @@ mod clob_adapter {
         assert!(clob.fee_details(&condition(3)).await.is_err());
     }
 }
+
+/// Lists what [FakeGamma] has above a liquidity floor of $1,000, as Gamma itself does.
+struct Floored(FakeGamma);
+
+#[async_trait]
+impl MarketSource for Floored {
+    async fn open_markets(&self) -> Result<Vec<Market>> {
+        let mut markets = self.0.open_markets().await?;
+        markets.retain(|m| {
+            m.liquidity_num
+                .is_some_and(|usd| usd >= Decimal::from(1000))
+        });
+        Ok(markets)
+    }
+    async fn markets(&self, ids: &[ConditionId]) -> Result<Vec<Market>> {
+        self.0.markets(ids).await
+    }
+}
+
+/// The market of a mark still to come has fallen below the liquidity floor; the process
+/// restarts.
+#[tokio::test]
+async fn a_market_taken_back_is_tracked_below_the_floor() {
+    let gamma = FakeGamma::default();
+    let clob = FakeClob::default();
+    let with_liquidity = |n: u8, usd: i64| {
+        gamma_market(
+            n,
+            json!({"liquidityNum": usd, "feeSchedule": {"rate": 0.04, "exponent": 1}}),
+        )
+    };
+    gamma.set(vec![with_liquidity(1, 900), with_liquidity(2, 5000)]);
+    let gamma = Floored(gamma);
+    let now = at("2026-12-01T00:00:00Z");
+    let mut state = RegistryState::new(&config(), table());
+    state.take_back([condition(1)]);
+    let (add, _, _) = unpack(state.poll(&gamma, &clob, now).await.unwrap());
+    let added: Vec<&ConditionId> = add.iter().map(|m| &m.info.condition_id).collect();
+    assert_eq!(added, [&condition(1), &condition(2)], "in the first update");
+    assert!(add[0].outcome_order.is_some());
+    // Without it, only the other one.
+    let mut state = RegistryState::new(&config(), table());
+    let (add, _, _) = unpack(state.poll(&gamma, &clob, now).await.unwrap());
+    assert_eq!(add.len(), 1);
+}

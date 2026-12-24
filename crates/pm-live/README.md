@@ -16,6 +16,7 @@
 ```sh
 pmlive run [--config PATH] [--mode shadow]
 pmlive import RECORDS.jsonl...
+pmlive replay RECORDS.jsonl [--engine-log DIR]
 pmlive markets [--config PATH]
 ```
 
@@ -23,6 +24,7 @@ pmlive markets [--config PATH]
 |---|---|
 | `run` | Run until SIGINT or SIGTERM |
 | `import` | Load records files into Postgres; can be repeated |
+| `replay` | Run an ended run's engine log through the engine again and check that it gives the same rows |
 | `markets` | Print how many markets the registry would select right now |
 
 `-c, --config` defaults to `./pmlive.toml`. `--mode` defaults to `shadow`; `paper` is refused because the paper broker is not built yet. Logs go to stdout, filtered by `RUST_LOG` (default `info`).
@@ -103,7 +105,7 @@ sudo install -m 755 target/release/pmlive /usr/local/bin/pmlive
 sudo systemctl restart pmlive
 ```
 
-After a restart, marks that came due while the process was down are stored as `untrusted`; the rest are taken on time. The 24 h volume baseline has to be fetched again, so detection is incomplete for the first minutes. Restart only when needed.
+After a restart, marks that came due while the process was down are stored as `untrusted`; the rest are taken on time, also in markets that have fallen below the liquidity floor since. The 24 h volume baseline has to be fetched again, so detection is incomplete for the first minutes. Restart only when needed.
 
 ### From a version without Postgres
 
@@ -183,7 +185,15 @@ sudo -u pmlive bash -c 'set -a; . /etc/pmlive/pmlive.env; pmlive import /var/lib
 sudo systemctl start pmlive
 ```
 
-Back up with `sudo -u pmlive pg_dump --format=custom pmlive > pmlive.dump`. Everything in the database can also be rebuilt from the records files.
+Back up with `sudo -u pmlive pg_dump --format=custom pmlive > pmlive.dump`. The database can also be rebuilt from the records files, except for up to a second of rows from before a crash or a `kill -9`: the files are written out once a second, Postgres four times.
+
+## Replaying a run
+
+```sh
+sudo -u pmlive pmlive replay /var/lib/pmlive/data/records/<run_id>.jsonl
+```
+
+It stops at the first row that differs. Use the version that made the run (the `code_version` of its first row), and do it before `engine_log_retention` deletes the run's first hour.
 
 ## Disk
 

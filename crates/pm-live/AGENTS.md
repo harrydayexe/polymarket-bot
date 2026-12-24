@@ -22,13 +22,14 @@ I/O tasks turn the outside world into `event::Envelope`s (`event_time` = exchang
 | `engine_log` | Writer, reader, and deletion of hours past `engine_log_retention` |
 | `sink` | `RecordSink`; `Persist` rows to `<data_dir>/records/<run_id>.jsonl`, always, and through `TeeSink` to Postgres too |
 | `db` | Postgres, if `DATABASE_URL` is set: `write_batch` (records to rows, idempotent), `PgSink` (bounded queue, one writer task, retries), the pending marks at a start, `import` of records files |
+| `replay` | `pmlive replay`: a recorded run's engine log through a fresh engine, its rows compared with the records file byte for byte |
 | `runtime` | Wiring, engine loop, executor, supervision, shutdown |
 
 Ownership: the registry task owns universe selection and fee resolution; the engine owns slot placement (`pm_core::market::TokenAssignment`) and issues `OpenSlot`/`Subscribe`/`Unsubscribe`/`CloseSlot`/`Resnapshot`. Anything in the engine that produces actions iterates ordered maps or sorted vectors, so replays are deterministic; keep it that way.
 
-Groups are closed and measured by timers, never by ticks: `step` fires due timers *before* it applies the event, so the current book is the book at that moment. The book before a group is captured when the group opens, because the ring may no longer hold it when the group closes. Marks are timers too; one that falls in a silence of over 5 s (no ticks: the process was stopped) is `untrusted`, and a missed mark is never filled in from later data. So tests that jump past a mark's time get `untrusted`: tick just before it.
+Groups are closed and measured by timers, never by ticks: `step` fires due timers *before* it applies the event, so the current book is the book at that moment. The book before a group is captured when the group opens, because the ring may no longer hold it when the group closes. Marks are timers too; one that falls in a silence of over 5 s (no ticks: the process was stopped) is `untrusted`, as is a group that was open or waiting then, and a missed mark is never filled in from later data. So tests that jump past a mark's time get `untrusted`: tick just before it.
 
-Marks outlive a run: `main` reads the pending ones from Postgres and they enter the engine as its first event, `MarksRestored`, so that a replay needs no database.
+Marks outlive a run: `main` reads the pending ones from Postgres and they enter the engine as its first event, `MarksRestored`, so that a replay needs no database. The registry takes the markets of the timed ones back (`Registry::take_back`) even below the liquidity floor.
 
 Schema changes are new files in `migrations/` (`NNNN_name.up.sql` and `.down.sql`), never edits of one that has been deployed. A batch is inserted by column name from JSON, and a name with no column is silently ignored: whatever you add to a `Record`, add to `one_of_each` and `read_back` in `db/tests.rs`. The connection string comes from the environment only; it must not reach the config, which is stored with every run, or the log.
 

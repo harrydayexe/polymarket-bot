@@ -42,6 +42,9 @@ pub struct PgSink {
     failure: Arc<OnceLock<String>>,
     /// The next row's place in the run's records.
     record_no: u64,
+    /// Why a row was refused, if one was. From then on all are, so that what is missing here is
+    /// the end of the run and not a hole in it.
+    refused: Option<&'static str>,
 }
 
 impl PgSink {
@@ -68,12 +71,13 @@ impl PgSink {
             writer: Some(writer),
             failure,
             record_no: 0,
+            refused: None,
         }
     }
 
     fn stopped(&self) -> io::Error {
-        let reason = self.failure.get().map_or("it was closed", String::as_str);
-        failed(reason)
+        let reason = self.failure.get().map(String::as_str);
+        failed(reason.or(self.refused).unwrap_or("it was closed"))
     }
 }
 
@@ -88,7 +92,7 @@ fn failed(reason: &str) -> io::Error {
 #[async_trait]
 impl RecordSink for PgSink {
     fn write(&mut self, record: &Record) -> io::Result<()> {
-        let Some(queue) = &self.queue else {
+        let Some(queue) = self.queue.as_ref().filter(|_| self.refused.is_none()) else {
             return Err(self.stopped());
         };
         match queue.try_send((self.record_no, record.clone())) {
@@ -96,16 +100,21 @@ impl RecordSink for PgSink {
                 self.record_no += 1;
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Full(_)) => Err(failed(
-                "it has been unreachable or too slow for so long that the queue is full",
-            )),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(self.stopped()),
+            Err(refusal) => {
+                self.refused = Some(match refusal {
+                    mpsc::error::TrySendError::Full(_) => {
+                        "it has been unreachable or too slow for so long that the queue is full"
+                    }
+                    mpsc::error::TrySendError::Closed(_) => "the writer stopped",
+                });
+                Err(self.stopped())
+            }
         }
     }
 
     /// Does not wait for the writer: rows are stored within [BATCH_WAIT] by themselves.
     fn flush(&mut self) -> io::Result<()> {
-        if self.failure.get().is_some() {
+        if self.failure.get().is_some() || self.refused.is_some() {
             return Err(self.stopped());
         }
         Ok(())
@@ -114,10 +123,12 @@ impl RecordSink for PgSink {
     /// Waits until every row is stored.
     async fn close(&mut self) -> io::Result<()> {
         self.queue = None;
-        if let Some(writer) = self.writer.take() {
-            writer
-                .await
-                .map_err(|error| failed(&format!("the writer panicked: {error}")))?;
+        // It stays in its place while it is waited for: if the wait is given up, dropping this
+        // stops it.
+        if let Some(writer) = &mut self.writer {
+            let ended = writer.await;
+            self.writer = None;
+            ended.map_err(|error| failed(&format!("the writer panicked: {error}")))?;
         }
         self.flush()
     }

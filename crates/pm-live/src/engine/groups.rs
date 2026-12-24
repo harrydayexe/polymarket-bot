@@ -41,7 +41,8 @@ pub struct Capture {
     pub before: Option<BookVersion>,
     /// The other token's book: C4 measures on it if the side turns out to be wrong (D4).
     pub sibling_before: Option<BookVersion>,
-    /// Whether the bought token's book was trusted when the group opened.
+    /// Whether the bought token's book was trusted when the group opened, and events have kept
+    /// coming since.
     pub trusted: bool,
     /// The bought token's [trust epoch](super::books::TokenBook::trust_epoch) then.
     pub trust_epoch: u64,
@@ -92,6 +93,14 @@ impl Groups {
             !seqs.is_empty()
         });
         before - self.open.len() - self.parked.len()
+    }
+
+    /// The books may have missed something since these groups opened: none is trusted.
+    pub fn distrust(&mut self) {
+        let parked = self.parked.values_mut().map(|p| &mut p.capture);
+        for capture in self.open.values_mut().chain(parked) {
+            capture.trusted = false;
+        }
     }
 
     /// Drops every group. Returns how many there were.

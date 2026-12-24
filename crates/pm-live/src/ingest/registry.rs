@@ -197,6 +197,12 @@ impl RegistryState {
         }
     }
 
+    /// Tracks `ids` again from the first poll on, if they are still open: markets with marks to
+    /// come from before a restart.
+    pub fn take_back(&mut self, ids: impl IntoIterator<Item = ConditionId>) {
+        self.registry.take_back(ids);
+    }
+
     /// The fee parameters for `info` at `now` (D13).
     async fn resolve_fees(
         &mut self,

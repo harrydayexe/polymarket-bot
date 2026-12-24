@@ -18,6 +18,7 @@ use pm_live::{
     db::{self, Db, PgSink, import::import},
     event::RestoredMarks,
     ingest::registry::{GammaSource, MarketSource},
+    replay::replay,
     runtime::{self, RunSetup, Sources},
     sink::{JsonlSink, RecordSink, TeeSink},
     variants::Variants,
@@ -46,6 +47,14 @@ enum Command {
     Import {
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Replays a run from the engine log and checks that it gives the rows of its records file.
+    Replay {
+        /// `<data_dir>/records/<run_id>.jsonl`, of a run that has ended.
+        records: PathBuf,
+        /// By default the `engine_log` beside the folder of the records file.
+        #[arg(long)]
+        engine_log: Option<PathBuf>,
     },
     /// Prints how many markets the registry would select right now.
     Markets {
@@ -121,6 +130,26 @@ async fn main() -> Result<()> {
                 bail!(
                     "{} mark results are for marks of runs not in Postgres: import those runs' files too, then these again",
                     imported.unknown_marks
+                );
+            }
+            Ok(())
+        }
+        Command::Replay {
+            records,
+            engine_log,
+        } => {
+            let engine_log = engine_log
+                .or_else(|| Some(records.parent()?.parent()?.join("engine_log")))
+                .context("give the engine log's folder with --engine-log")?;
+            let replayed = replay(&records, &engine_log)?;
+            println!(
+                "{}: {} events replayed; all {} rows identical, {} groups among them",
+                replayed.run_id, replayed.events, replayed.rows, replayed.groups
+            );
+            if replayed.beyond_the_file > 0 {
+                println!(
+                    "({} more rows than the file has: the run was killed before it wrote them)",
+                    replayed.beyond_the_file
                 );
             }
             Ok(())

@@ -43,6 +43,15 @@ struct Line<'a> {
     record: &'a Record,
 }
 
+/// The line of a records file with `record`, without the line break.
+///
+/// # Errors
+///
+/// If the record cannot be serialised.
+pub fn line(run_id: &str, record: &Record) -> serde_json::Result<String> {
+    serde_json::to_string(&Line { run_id, record })
+}
+
 /// A line of a records file, read back.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct StoredLine {
@@ -108,8 +117,9 @@ pub struct TeeSink {
 #[async_trait]
 impl RecordSink for TeeSink {
     fn write(&mut self, record: &Record) -> std::io::Result<()> {
-        self.file.write(record)?;
-        self.other.write(record)
+        // Both, whatever the first's outcome.
+        let file = self.file.write(record);
+        self.other.write(record).and(file)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

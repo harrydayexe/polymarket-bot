@@ -947,16 +947,18 @@ async fn a_full_queue_refuses_rows_and_the_file_has_them() {
         };
         let (n, error) = timeout(Duration::from_secs(10), refused).await.unwrap();
         assert!(n >= 100, "refused at {n}");
-        assert!(error.to_string().contains("pmlive import"), "{error}");
-        assert!(
-            timeout(Duration::from_millis(300), sink.close())
-                .await
-                .is_err(),
-            "nothing can be stored"
-        );
-        drop(sink);
-        // Every row, the refused one too, is in the file.
+        // Later rows are refused too, though there may be room again: no hole.
         proxy.up.send_replace(true);
+        sleep(Duration::from_secs(1)).await;
+        assert!(sink.write(&metric(n + 1)).is_err());
+        assert_eq!(
+            count(&db, "SELECT max(record_no) + 1 - count(*) FROM metrics").await,
+            1,
+            "from the row after the run's own to the last before the refused one"
+        );
+        assert!(error.to_string().contains("pmlive import"), "{error}");
+        assert!(sink.close().await.is_err(), "some rows are missing");
+        // Every row, the refused ones too, is in the file.
         let imported = import(&db, &[path]).await.unwrap();
         let metrics = imported
             .counts
@@ -965,8 +967,45 @@ async fn a_full_queue_refuses_rows_and_the_file_has_them() {
             .unwrap();
         assert_eq!(
             (metrics.in_files, metrics.in_database),
-            (n as u64 + 1, n as u64 + 1)
+            (n as u64 + 2, n as u64 + 2)
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn giving_up_on_closing_stops_the_writer() {
+    with_db(|TestDb { db, options }| async move {
+        let proxy = Proxy::start(&options).await;
+        let mut sink = PgSink::start(proxy.open(options).await, "r-1");
+        proxy.up.send_replace(false);
+        sink.write(&metric(0)).unwrap();
+        let closing = timeout(Duration::from_millis(400), sink.close()).await;
+        assert!(closing.is_err(), "nothing can be stored");
+        drop(sink);
+        proxy.up.send_replace(true);
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(count(&db, "SELECT count(*) FROM metrics").await, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_cancelled_statement_is_retried() {
+    with_db(|TestDb { db, .. }| async move {
+        // A lock held for a while, on a connection that gives up on it at once.
+        let mut held = db.pool().begin().await.unwrap();
+        held.execute("LOCK TABLE metrics").await.unwrap();
+        for limit in ["lock_timeout", "statement_timeout"] {
+            let mut tx = db.pool().begin().await.unwrap();
+            let set: &'static str = match limit {
+                "lock_timeout" => "SET LOCAL lock_timeout = '10ms'",
+                _ => "SET LOCAL statement_timeout = '10ms'",
+            };
+            tx.execute(set).await.unwrap();
+            let refusal = tx.execute("SELECT * FROM metrics").await.unwrap_err();
+            assert!(DbError::Sql(refusal).is_transient(), "{limit}");
+        }
     })
     .await;
 }

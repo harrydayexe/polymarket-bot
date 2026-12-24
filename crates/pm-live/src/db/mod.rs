@@ -80,8 +80,11 @@ fn transient(error: &sqlx::Error) -> bool {
         | sqlx::Error::WorkerCrashed => true,
         sqlx::Error::Database(refusal) => refusal.code().is_some_and(|code| {
             // Connection exceptions; shutting down or starting; out of connections, memory or
-            // disk; and transactions that lost out to another.
-            ["08", "57P", "53", "40"].iter().any(|class| code.starts_with(class))
+            // disk; transactions that lost out to another; statements cancelled or timed out;
+            // and locks not granted in time.
+            ["08", "57P", "53", "40", "57014", "55P03"]
+                .iter()
+                .any(|class| code.starts_with(class))
         }),
         _ => false,
     }

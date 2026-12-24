@@ -290,6 +290,9 @@ impl Engine {
             .map_or(envelope.available_at, |n| n.max(envelope.available_at));
         self.silent = self.was_silent(now);
         self.now = Some(now);
+        if self.silent {
+            self.groups.distrust();
+        }
         let mut actions = self.fire_timers(now)?;
         self.counters.add("events", envelope.event.name(), 1);
         if let Some(slot) = envelope.event.ws_slot()
@@ -476,8 +479,14 @@ impl Engine {
         let Some(market) = self.markets.get(&condition) else {
             return Ok(());
         };
-        let print = RawPrint::from_ws(event, now)
-            .and_then(|raw| NormalisedPrint::new(&raw, &market.info.tokens));
+        if event.market != condition {
+            self.counters.add("trades_market_mismatch", "", 1);
+        }
+        let print = RawPrint::from_ws(event, now).and_then(|mut raw| {
+            // The token says which market it is, whatever the message calls it.
+            raw.condition_id = condition.clone();
+            NormalisedPrint::new(&raw, &market.info.tokens)
+        });
         let Ok(print) = print else {
             self.counters.add("trades_not_normalisable", "", 1);
             return Ok(());

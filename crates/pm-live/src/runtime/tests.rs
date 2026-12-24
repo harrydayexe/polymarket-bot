@@ -20,12 +20,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 use super::*;
 use crate::{
-    action::{Horizon, Mark, MarkStatus, ResolvedBy, SubjectKind},
+    action::{Horizon, Mark, MarkStatus, Metric, RegistryHint, ResolvedBy, SubjectKind},
     detect::{MeasurementFlag, Tier1Outcome},
     engine::books::Distrust,
     engine_log::LogReader,
     event::Envelope,
-    sink::MemorySink,
+    sink::{JsonlSink, MemorySink, StoredLine, TeeSink},
     test_support::{book_json, no, price_change_json, yes},
 };
 
@@ -429,6 +429,38 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
     );
     assert_eq!(replay.pending_marks().count(), 4);
 
+    // `pmlive replay` finds the same from the files alone, and notices a changed row.
+    let store = |run_dir: &std::path::Path, records: &[Record]| {
+        let mut file = JsonlSink::create(run_dir, "r-test").unwrap();
+        for record in records {
+            file.write(record).unwrap();
+        }
+        file.flush().unwrap();
+        file.path().to_owned()
+    };
+    let engine_log = dir.path().join("engine_log");
+    let whole = crate::replay::replay(&store(dir.path(), &records), &engine_log).unwrap();
+    assert_eq!(
+        (whole.events, whole.rows, whole.groups),
+        (engine.seq(), records.len() as u64 - 1, 2)
+    );
+    assert_eq!(whole.beyond_the_file, 0);
+    let other = tempfile::tempdir().unwrap();
+    let mut changed = records.clone();
+    let Some(Record::Tier1Eval { eval, .. }) = changed
+        .iter_mut()
+        .find(|r| matches!(r, Record::Tier1Eval { .. }))
+    else {
+        panic!("an evaluation was stored");
+    };
+    eval.outcome = Tier1Outcome::Failed;
+    let error = crate::replay::replay(&store(other.path(), &changed), &engine_log).unwrap_err();
+    assert!(error.to_string().contains("differs"), "{error:#}");
+    let killed = tempfile::tempdir().unwrap();
+    let cut = store(killed.path(), &records[..records.len() - 3]);
+    let short = crate::replay::replay(&cut, &engine_log).unwrap();
+    assert_eq!(short.beyond_the_file, 3);
+
     // And the market and its fees, a complete (empty) backfill, and metrics.
     assert!(records.iter().any(|r| matches!(r, crate::action::Record::MarketFees { fees, .. } if fees.source == pm_core::units::FeeSource::Gamma)));
     assert!(
@@ -436,4 +468,63 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
             .iter()
             .any(|r| matches!(r, crate::action::Record::Metric(m) if m.name == "decode_errors"))
     );
+}
+
+/// A second sink that refuses its second row and every later one.
+struct Refuses(usize);
+
+#[async_trait]
+impl RecordSink for Refuses {
+    fn write(&mut self, _: &Record) -> std::io::Result<()> {
+        self.0 += 1;
+        if self.0 < 2 {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!("refused row {}", self.0)))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_file_gets_every_row_of_a_step_whose_second_sink_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = JsonlSink::create(dir.path(), "r-1").unwrap();
+    let path = file.path().to_owned();
+    let (events, _events) = mpsc::channel(8);
+    let (hints, mut hinted) = mpsc::unbounded_channel();
+    let (backfill, _backfill) = mpsc::unbounded_channel();
+    let (polls, _polls) = mpsc::unbounded_channel();
+    let mut executor = Executor {
+        config: Arc::new(Config::default()),
+        clock: Arc::new(pm_core::clock::SystemClock),
+        events,
+        slots: BTreeMap::new(),
+        tracker: TaskTracker::new(),
+        token: CancellationToken::new(),
+        failed: Arc::new(AtomicBool::new(false)),
+        hints,
+        backfill,
+        polls,
+        sink: Box::new(TeeSink {
+            file,
+            other: Box::new(Refuses(0)),
+        }),
+    };
+    let rows: Vec<Record> = (0..9)
+        .map(|n| Record::Metric(Metric::new("row", pm_core::test_util::t(n), n as f64)))
+        .collect();
+    let mut step: Vec<Action> = rows.iter().cloned().map(Action::Persist).collect();
+    step.insert(5, Action::RegistryHint(RegistryHint::NewMarket));
+    let error = format!("{:#}", executor.execute(step).unwrap_err());
+    assert!(error.contains("refused row 2"), "the first cause: {error}");
+    assert!(hinted.try_recv().is_err(), "nothing else is carried out");
+    executor.sink.close().await.unwrap();
+    let stored: Vec<Record> = std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<StoredLine>(line).unwrap().record)
+        .collect();
+    assert_eq!(stored, rows);
 }

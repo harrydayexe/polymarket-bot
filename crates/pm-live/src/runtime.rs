@@ -144,71 +144,82 @@ struct Executor {
 }
 
 impl Executor {
+    /// Carries out `actions`. After a failure only the rows among them are still written: the
+    /// records file must have every row of the step, whatever happened to Postgres.
     fn execute(&mut self, actions: Vec<Action>) -> Result<()> {
+        let mut outcome = Ok(());
         for action in actions {
-            match action {
-                Action::OpenSlot { slot, tokens } => {
-                    let channel =
-                        open_channel(&self.config.endpoints.ws, &self.config.ingest, tokens)
-                            .with_context(|| format!("could not open slot {slot}"))?;
-                    let handle = channel.handle();
-                    let tokens = {
-                        let handle = handle.clone();
-                        move || handle.asset_ids()
-                    };
-                    tracing::info!(%slot, tokens = handle.asset_ids().len(), "opening connection slot");
-                    let task = run_slot(
-                        slot.clone(),
-                        channel,
-                        tokens,
-                        self.clock.clone(),
-                        self.events.clone(),
-                    );
-                    self.tracker.spawn(supervise(
-                        "slot",
-                        self.token.clone(),
-                        self.failed.clone(),
-                        async move { task.await.map_err(anyhow::Error::from) },
-                    ));
-                    self.slots.insert(slot, handle);
+            if outcome.is_ok() || matches!(action, Action::Persist(_)) {
+                let done = self.carry_out(action);
+                // The first failure is the cause of any later one.
+                outcome = outcome.and(done);
+            }
+        }
+        outcome
+    }
+
+    fn carry_out(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::OpenSlot { slot, tokens } => {
+                let channel = open_channel(&self.config.endpoints.ws, &self.config.ingest, tokens)
+                    .with_context(|| format!("could not open slot {slot}"))?;
+                let handle = channel.handle();
+                let tokens = {
+                    let handle = handle.clone();
+                    move || handle.asset_ids()
+                };
+                tracing::info!(%slot, tokens = handle.asset_ids().len(), "opening connection slot");
+                let task = run_slot(
+                    slot.clone(),
+                    channel,
+                    tokens,
+                    self.clock.clone(),
+                    self.events.clone(),
+                );
+                self.tracker.spawn(supervise(
+                    "slot",
+                    self.token.clone(),
+                    self.failed.clone(),
+                    async move { task.await.map_err(anyhow::Error::from) },
+                ));
+                self.slots.insert(slot, handle);
+            }
+            Action::Subscribe { slot, tokens } => self.handle(&slot)?.subscribe(tokens)?,
+            Action::Unsubscribe { slot, tokens } => self.handle(&slot)?.unsubscribe(tokens)?,
+            Action::Resnapshot { slot, tokens } => {
+                tracing::info!(%slot, tokens = tokens.len(), "resubscribing to force fresh books");
+                let handle = self.handle(&slot)?;
+                handle.unsubscribe(tokens.clone())?;
+                handle.subscribe(tokens)?;
+            }
+            Action::CloseSlot { slot } => {
+                if let Some(handle) = self.slots.remove(&slot) {
+                    tracing::info!(%slot, "closing connection slot");
+                    handle.close();
                 }
-                Action::Subscribe { slot, tokens } => self.handle(&slot)?.subscribe(tokens)?,
-                Action::Unsubscribe { slot, tokens } => self.handle(&slot)?.unsubscribe(tokens)?,
-                Action::Resnapshot { slot, tokens } => {
-                    tracing::info!(%slot, tokens = tokens.len(), "resubscribing to force fresh books");
-                    let handle = self.handle(&slot)?;
-                    handle.unsubscribe(tokens.clone())?;
-                    handle.subscribe(tokens)?;
-                }
-                Action::CloseSlot { slot } => {
-                    if let Some(handle) = self.slots.remove(&slot) {
-                        tracing::info!(%slot, "closing connection slot");
-                        handle.close();
-                    }
-                }
-                Action::RequestBackfill {
+            }
+            Action::RequestBackfill {
+                conditions,
+                from,
+                until,
+            } => {
+                // The backfill task stopping means the run is ending.
+                let _ = self.backfill.send(BackfillRequest {
                     conditions,
                     from,
                     until,
-                } => {
-                    // The backfill task stopping means the run is ending.
-                    let _ = self.backfill.send(BackfillRequest {
-                        conditions,
-                        from,
-                        until,
-                    });
-                }
-                Action::PollResolutions { conditions } => {
-                    let _ = self.polls.send(conditions);
-                }
-                Action::RegistryHint(hint) => {
-                    let _ = self.hints.send(hint);
-                }
-                Action::Persist(record) => self
-                    .sink
-                    .write(&record)
-                    .context("could not store a record")?,
+                });
             }
+            Action::PollResolutions { conditions } => {
+                let _ = self.polls.send(conditions);
+            }
+            Action::RegistryHint(hint) => {
+                let _ = self.hints.send(hint);
+            }
+            Action::Persist(record) => self
+                .sink
+                .write(&record)
+                .context("could not store a record")?,
         }
         Ok(())
     }
@@ -278,6 +289,17 @@ pub async fn run(
     let (polls_tx, polls) = mpsc::unbounded_channel();
     let tracker = TaskTracker::new();
     let failed = Arc::new(AtomicBool::new(false));
+    let mut registry = RegistryState::new(&config.ingest, fee_table);
+    let now = clock.now();
+    // Below the liquidity floor by now, a market would not be tracked again by itself, and its
+    // marks could not be taken.
+    registry.take_back(
+        restored
+            .marks
+            .iter()
+            .filter(|mark| mark.due_at.is_some_and(|due| due > now))
+            .map(|mark| mark.condition_id.clone()),
+    );
     if !restored.marks.is_empty() {
         tracing::info!(marks = restored.marks.len(), "taking over pending marks");
         // Before any task can send: it is the first event.
@@ -291,7 +313,7 @@ pub async fn run(
         token.clone(),
         failed.clone(),
         registry_task(
-            RegistryState::new(&config.ingest, fee_table),
+            registry,
             sources.markets,
             sources.clob,
             clock.clone(),

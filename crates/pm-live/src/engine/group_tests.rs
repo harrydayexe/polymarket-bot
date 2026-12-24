@@ -171,6 +171,16 @@ fn stored(actions: &[Action]) -> Stored<'_> {
     }
 }
 
+fn measurements(actions: &[Action]) -> Vec<&Measurement> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Persist(Record::PrintGroup { measurement, .. }) => Some(&**measurement),
+            _ => None,
+        })
+        .collect()
+}
+
 fn no_groups(actions: &[Action]) -> bool {
     !persisted(actions)
         .iter()
@@ -620,4 +630,45 @@ fn envelope_times_are_cut_to_what_the_log_keeps() {
     assert_eq!(envelope.available_at, t(5) + TimeDelta::microseconds(1));
     let line = serde_json::to_string(&envelope).unwrap();
     assert_eq!(serde_json::from_str::<Envelope>(&line).unwrap(), envelope);
+}
+
+#[test]
+fn a_trade_naming_another_market_counts_for_the_market_of_its_token() {
+    let shouted = ConditionId::new(condition(1).as_str().to_uppercase());
+    for named in [condition(2), condition(9), shouted] {
+        let mut h = ready();
+        h.add(T0 - 500, &[2]);
+        h.feed(
+            T0 + 20,
+            Event::WsTrade {
+                slot: slot(),
+                trade: trade(&named, &yes(1), "BUY", "0.21", "1000", "0xa", T0),
+            },
+        );
+        let actions = h.feed(T0 + 5000, Event::Tick);
+        let of: Vec<&ConditionId> = measurements(&actions)
+            .iter()
+            .map(|m| &m.condition_id)
+            .collect();
+        assert_eq!(of, [&condition(1)], "named {named}");
+        let actions = h.engine.finish();
+        assert_eq!(metrics(&actions, "trades_market_mismatch")[0].value, 1.0);
+    }
+}
+
+/// The machine slept with a group open, or waiting for its book.
+#[test]
+fn a_group_that_sat_through_a_silence_is_untrusted() {
+    for closed_first in [false, true] {
+        let mut h = ready();
+        buy(&mut h, "0.21", "1000", "0xa", T0, T0 + 20);
+        if closed_first {
+            assert!(no_groups(&h.feed(T0 + 400, Event::Tick)), "waits");
+        }
+        let mut actions = h.feed(T0 + 60_000, Event::Tick);
+        actions.extend(h.feed(T0 + 63_000, Event::Tick));
+        let measured = measurements(&actions);
+        assert_eq!(measured.len(), 1);
+        assert!(!measured[0].trusted);
+    }
 }
