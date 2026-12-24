@@ -52,7 +52,8 @@ fn main() {
             exchange_ts: t(i),
             recv_ts: t(50 + i),
         };
-        grouper.push(NormalisedPrint::new(&raw, &info.tokens).expect("a print of the market"));
+        let _ =
+            grouper.push(NormalisedPrint::new(&raw, &info.tokens).expect("a print of the market"));
     }
     let group = grouper.flush().remove(0);
     let context = GroupContext {

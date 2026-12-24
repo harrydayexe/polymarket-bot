@@ -67,6 +67,8 @@ pub struct TokenBook {
     pub(crate) alarmed: bool,
     /// Some message for this token had no usable exchange timestamp.
     no_exchange_ts: bool,
+    /// How many times trust has been lost.
+    trust_epoch: u64,
 }
 
 impl TokenBook {
@@ -78,6 +80,7 @@ impl TokenBook {
             untrusted_since: Some(now),
             alarmed: false,
             no_exchange_ts: false,
+            trust_epoch: 0,
         }
     }
 
@@ -93,6 +96,12 @@ impl TokenBook {
     /// Why the book is untrusted, or `None` if it is trusted.
     pub fn distrust(&self) -> Option<Distrust> {
         self.distrust
+    }
+
+    /// Changes whenever trust is lost: a book trusted at two moments with the same epoch was
+    /// trusted throughout.
+    pub fn trust_epoch(&self) -> u64 {
+        self.trust_epoch
     }
 
     pub fn untrusted_since(&self) -> Option<UtcMicros> {
@@ -130,6 +139,7 @@ impl TokenBook {
     /// ongoing episode).
     pub fn distrust_from(&mut self, reason: Distrust, at: UtcMicros) {
         self.distrust = Some(reason);
+        self.trust_epoch += 1;
         self.untrusted_since.get_or_insert(at);
     }
 
@@ -403,6 +413,25 @@ mod tests {
         assert!(token.version_before(t(-9000)).is_none());
         assert!(token.has_version_since(t(100)));
         assert!(!token.has_version_since(t(101)));
+    }
+
+    #[test]
+    fn the_trust_epoch_tells_a_recovered_book_from_one_never_lost() {
+        let mut token = TokenBook::new(t(0));
+        token
+            .apply_snapshot(book(0), Some(t(0)), t(0), LIMITS)
+            .unwrap();
+        let epoch = token.trust_epoch();
+        token
+            .apply_snapshot(book(1), Some(t(1)), t(1), LIMITS)
+            .unwrap();
+        assert_eq!(token.trust_epoch(), epoch, "a fresh book loses no trust");
+        token.distrust_from(Distrust::Disconnected, t(2));
+        token
+            .apply_snapshot(book(3), Some(t(3)), t(3), LIMITS)
+            .unwrap();
+        assert!(token.is_trusted());
+        assert_ne!(token.trust_epoch(), epoch);
     }
 
     #[test]

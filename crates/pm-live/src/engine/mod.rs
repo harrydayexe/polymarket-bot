@@ -4,17 +4,19 @@
 //! C2 state: the universe as the registry task reported it, token placement on connection
 //! slots, per-token books with trust (§3.4), per-condition rolling volume (§3.6), the
 //! `price_change`/`last_trade_price` ordering tracker, timers, and counters written as metrics.
+//! C3 state: open groups of prints and what was captured around them ([groups]).
 //!
 //! Determinism: anything that produces actions iterates ordered maps or sorted vectors, so a
 //! replay of the same envelopes yields the same actions.
 
 pub mod books;
+pub mod groups;
 pub mod ordering;
 pub mod volume;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::TimeDelta;
+use chrono::{SubsecRound, TimeDelta};
 use marcasite::{
     types::{ConditionId, TokenId},
     ws::{BookEvent, LastTradePriceEvent, MarketResolvedEvent, PriceChangeEvent},
@@ -28,13 +30,17 @@ use pm_core::{
     normalize::{NormalisedPrint, RawPrint},
     units::{Usd, UtcMicros},
 };
+use rust_decimal::Decimal;
 
 use crate::{
     action::{Action, Metric, Record, RegistryHint},
     config::EngineConfig,
     event::{BackfillPrint, Envelope, Event, LiveMarket, MarketChanged, RemovedMarket, Stamped},
+    ids::IdSource,
+    variants::Detector,
 };
 use books::{Distrust, RingLimits, TokenBook};
+use groups::Groups;
 use ordering::{Observation, OrderingTracker};
 use volume::ConditionVolume;
 
@@ -72,6 +78,10 @@ enum Timer {
     /// Resubscribe tokens of `slot` still untrusted after its decode errors
     /// ([SlotState::decode_errors]), and backfill the coalesced ones.
     Resnapshot { slot: ConnSlotId },
+    /// Close the groups that have been quiet for a window.
+    CloseGroups,
+    /// Group `seq` has waited long enough for a book update after its last trade.
+    PostBook { seq: u64 },
 }
 
 /// Counters, written as metrics every `metrics_interval` and reset.
@@ -83,6 +93,13 @@ struct Counters {
 impl Counters {
     fn add(&mut self, name: &'static str, label: &'static str, n: u64) {
         *self.counts.entry((name, label)).or_default() += n;
+    }
+
+    /// As [Self::add], but nothing for a count of 0, which would be written as a metric.
+    fn add_some(&mut self, name: &'static str, label: &'static str, n: usize) {
+        if n > 0 {
+            self.add(name, label, n as u64);
+        }
     }
 
     fn drain(&mut self, at: UtcMicros) -> Vec<Metric> {
@@ -119,12 +136,18 @@ pub struct Engine {
     books: BTreeMap<TokenId, TokenBook>,
     volumes: BTreeMap<ConditionId, ConditionVolume>,
     ordering: OrderingTracker,
+    detectors: Vec<Detector>,
+    groups: Groups,
+    ids: IdSource,
     timers: BTreeMap<(UtcMicros, u64), Timer>,
     next_timer: u64,
     counters: Counters,
     next_metrics_at: Option<UtcMicros>,
     next_scan_at: Option<UtcMicros>,
 }
+
+/// More shares than one print can be for.
+const MAX_PRINT_SHARES: i64 = 1_000_000_000_000;
 
 fn delta(duration: std::time::Duration) -> TimeDelta {
     TimeDelta::from_std(duration).unwrap_or(TimeDelta::MAX)
@@ -151,13 +174,26 @@ fn push_backfills(backfills: Backfills, actions: &mut Vec<Action>) {
 }
 
 impl Engine {
-    pub fn new(config: EngineConfig) -> Self {
+    /// An engine for run `run_id` (its rows' ids are derived from it, so a replay under the same
+    /// id repeats them), evaluating every group with each of `detectors`.
+    ///
+    /// # Errors
+    ///
+    /// If the config's grouping settings are unusable; `Config::validate` refuses them.
+    pub fn new(
+        config: EngineConfig,
+        run_id: &str,
+        detectors: Vec<Detector>,
+    ) -> Result<Self, InvariantViolation> {
         let limits = RingLimits {
             window: config.book_ring_window,
             capacity: config.book_ring_capacity,
         };
-        Self {
+        Ok(Self {
             assignment: TokenAssignment::new(config.tokens_per_connection),
+            groups: Groups::new(config.grouper_config())?,
+            detectors,
+            ids: IdSource::new(run_id),
             config,
             limits,
             seq: 0,
@@ -175,12 +211,17 @@ impl Engine {
             counters: Counters::default(),
             next_metrics_at: None,
             next_scan_at: None,
-        }
+        })
     }
 
-    /// Gives a received event the next sequence number.
+    /// Gives a received event the next sequence number. Its times are cut to the microseconds
+    /// the engine log keeps: with anything finer, a timer due within the same microsecond could
+    /// fire live but not on replay, or the other way round.
     pub fn accept(&self, stamped: Stamped) -> Envelope {
-        stamped.into_envelope(self.seq + 1)
+        let mut envelope = stamped.into_envelope(self.seq + 1);
+        envelope.event_time = envelope.event_time.trunc_subsecs(6);
+        envelope.available_at = envelope.available_at.trunc_subsecs(6);
+        envelope
     }
 
     /// The last sequence number consumed.
@@ -231,7 +272,7 @@ impl Engine {
             .now
             .map_or(envelope.available_at, |n| n.max(envelope.available_at));
         self.now = Some(now);
-        let mut actions = self.fire_timers(now);
+        let mut actions = self.fire_timers(now)?;
         self.counters.add("events", envelope.event.name(), 1);
         if let Some(slot) = envelope.event.ws_slot()
             && let Some(state) = self.slots.get_mut(slot)
@@ -239,11 +280,11 @@ impl Engine {
             state.last_message_at = Some(now);
         }
         match envelope.event {
-            Event::WsBook { slot, book } => self.on_book(&slot, &book, now)?,
+            Event::WsBook { slot, book } => self.on_book(&slot, &book, now, &mut actions)?,
             Event::WsPriceChange { change, .. } => {
                 self.on_price_change(&change, now, &mut actions)?
             }
-            Event::WsTrade { trade, .. } => self.on_trade(&trade, now, &mut actions),
+            Event::WsTrade { trade, .. } => self.on_trade(&trade, now, &mut actions)?,
             Event::WsTickSize { tick, .. } => {
                 if let Some(book) = self.books.get_mut(&tick.asset_id) {
                     book.apply_tick_size(
@@ -253,6 +294,7 @@ impl Engine {
                         self.limits,
                     )?;
                 }
+                self.measure_parked(&tick.asset_id, now, &mut actions)?;
             }
             Event::WsMarketResolved { resolved, .. } => {
                 if !self.markets.contains_key(&resolved.market) {
@@ -362,6 +404,7 @@ impl Engine {
         slot: &ConnSlotId,
         event: &BookEvent,
         now: UtcMicros,
+        actions: &mut Vec<Action>,
     ) -> Result<(), InvariantViolation> {
         let Some(token) = self.books.get_mut(&event.asset_id) else {
             self.counters.add("ws_untracked_token", "book", 1);
@@ -377,7 +420,8 @@ impl Engine {
             Some(event.timestamp),
             now,
             self.limits,
-        )
+        )?;
+        self.measure_parked(&event.asset_id, now, actions)
     }
 
     fn on_price_change(
@@ -411,14 +455,20 @@ impl Engine {
             if !book.apply_changes(&changes, Some(event.timestamp), now, self.limits)? {
                 self.counters.add("price_change_without_book", "", 1);
             }
+            self.measure_parked(&token, now, actions)?;
         }
         Ok(())
     }
 
-    fn on_trade(&mut self, event: &LastTradePriceEvent, now: UtcMicros, actions: &mut Vec<Action>) {
+    fn on_trade(
+        &mut self,
+        event: &LastTradePriceEvent,
+        now: UtcMicros,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), InvariantViolation> {
         let Some(condition) = self.token_market.get(&event.asset_id).cloned() else {
             self.counters.add("ws_untracked_token", "trade", 1);
-            return;
+            return Ok(());
         };
         if let Some(seen) =
             self.ordering
@@ -427,17 +477,25 @@ impl Engine {
             actions.push(observation_metric(seen));
         }
         let Some(market) = self.markets.get(&condition) else {
-            return;
+            return Ok(());
         };
         let print = RawPrint::from_ws(event, now)
             .and_then(|raw| NormalisedPrint::new(&raw, &market.info.tokens));
-        match (print, self.volumes.get_mut(&condition)) {
-            (Ok(print), Some(volume)) => {
-                volume.record_live(&print);
-            }
-            (Err(_), _) => self.counters.add("trades_not_normalisable", "", 1),
-            (Ok(_), None) => {}
+        let Ok(print) = print else {
+            self.counters.add("trades_not_normalisable", "", 1);
+            return Ok(());
+        };
+        if print.shares.value() > Decimal::from(MAX_PRINT_SHARES) {
+            // Sums over a group must not overflow whatever the remote side sends.
+            self.counters.add("trades_implausible", "", 1);
+            return Ok(());
         }
+        // Before the volume, so a group's baseline never includes the group.
+        self.group_print(&print, now, actions)?;
+        if let Some(volume) = self.volumes.get_mut(&condition) {
+            volume.record_live(&print);
+        }
+        Ok(())
     }
 
     fn on_conn_up(
@@ -641,6 +699,9 @@ impl Engine {
             }
         }
         for removed in &remove {
+            let dropped = self.groups.forget(&removed.condition_id);
+            self.counters
+                .add_some("groups_dropped", "market_removed", dropped);
             for token in [&removed.tokens.yes, &removed.tokens.no] {
                 self.books.remove(token);
                 self.token_slot.remove(token);
@@ -761,7 +822,7 @@ impl Engine {
         self.timers.insert((due, self.next_timer), timer);
     }
 
-    fn fire_timers(&mut self, now: UtcMicros) -> Vec<Action> {
+    fn fire_timers(&mut self, now: UtcMicros) -> Result<Vec<Action>, InvariantViolation> {
         let mut actions = Vec::new();
         while let Some(entry) = self.timers.first_entry() {
             if entry.key().0 > now {
@@ -769,9 +830,11 @@ impl Engine {
             }
             match entry.remove() {
                 Timer::Resnapshot { slot } => self.resnapshot(slot, now, &mut actions),
+                Timer::CloseGroups => self.close_groups(now, &mut actions)?,
+                Timer::PostBook { seq } => self.post_book_due(seq, now, &mut actions)?,
             }
         }
-        actions
+        Ok(actions)
     }
 
     /// A decode error's resnapshot is due: resubscribes the slot's tokens still untrusted from
@@ -830,11 +893,15 @@ impl Engine {
         push_backfills(backfills, actions);
     }
 
-    /// Counters not yet written, as metrics: for a clean shutdown.
-    pub fn flush_metrics(&mut self) -> Vec<Action> {
+    /// Ends the run at a clean shutdown: drops the groups not measured yet (counting them) and
+    /// returns the counters not yet written, as metrics.
+    pub fn finish(&mut self) -> Vec<Action> {
         let Some(now) = self.now else {
             return Vec::new();
         };
+        let dropped = self.groups.clear();
+        self.counters
+            .add_some("groups_dropped", "shutdown", dropped);
         self.counters
             .drain(now)
             .into_iter()
@@ -932,5 +999,7 @@ fn observation_metric(seen: Observation) -> Action {
     Action::Persist(Record::Metric(metric.label("order", seen.arrival.as_str())))
 }
 
+#[cfg(test)]
+mod group_tests;
 #[cfg(test)]
 mod tests;

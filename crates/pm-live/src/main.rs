@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use pm_core::{
     client::Clients,
     clock::{SharedClock, SystemClock},
@@ -13,10 +13,12 @@ use pm_core::{
     random::{RandomSource, SystemRandom},
 };
 use pm_live::{
+    action::RunMode,
     config::Config,
     ingest::registry::{GammaSource, MarketSource},
-    runtime::{self, Sources},
+    runtime::{self, RunSetup, Sources},
     sink::JsonlSink,
+    variants::Variants,
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -34,22 +36,14 @@ enum Command {
     Run {
         #[arg(short, long, default_value = "./pmlive.toml")]
         config: PathBuf,
-        #[arg(long, value_enum, default_value_t = Mode::Shadow)]
-        mode: Mode,
+        #[arg(long, value_enum, default_value_t = RunMode::Shadow)]
+        mode: RunMode,
     },
     /// Prints how many markets the registry would select right now.
     Markets {
         #[arg(short, long, default_value = "./pmlive.toml")]
         config: PathBuf,
     },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Mode {
-    /// Detectors, scoring, marks and strategy intents logged; no paper fills.
-    Shadow,
-    /// Shadow plus the paper broker (needs C7).
-    Paper,
 }
 
 fn load(path: &std::path::Path) -> Result<(Config, Clients)> {
@@ -101,12 +95,15 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Run { config, mode } => {
-            if matches!(mode, Mode::Paper) {
+            if mode == RunMode::Paper {
                 bail!("paper mode needs the paper broker (C7), which is not built yet");
             }
             let (config, clients) = load(&config)?;
-            let table = FeeTable::load(&config.run.fee_table).with_context(|| {
+            let fee_table = FeeTable::load(&config.run.fee_table).with_context(|| {
                 format!("loading the fee table {}", config.run.fee_table.display())
+            })?;
+            let variants = Variants::load(&config.run.variants).with_context(|| {
+                format!("loading the variants {}", config.run.variants.display())
             })?;
             let clock: SharedClock = Arc::new(SystemClock);
             let run_id = format!(
@@ -126,16 +123,14 @@ async fn main() -> Result<()> {
             };
             let token = CancellationToken::new();
             tokio::spawn(shutdown_signal(token.clone()));
-            let outcome = runtime::run(
-                Arc::new(config),
-                &run_id,
-                clock,
-                sources,
-                table,
-                Box::new(sink),
-                token,
-            )
-            .await?;
+            let setup = RunSetup {
+                run_id,
+                mode,
+                config: Arc::new(config),
+                variants,
+                fee_table,
+            };
+            let outcome = runtime::run(setup, clock, sources, Box::new(sink), token).await?;
             tracing::info!(
                 files = outcome.log_files.len(),
                 envelopes = outcome.engine.seq(),

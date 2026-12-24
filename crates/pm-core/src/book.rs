@@ -17,7 +17,7 @@ use marcasite::{
     ws::{BookEvent, PriceChange},
 };
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     archive::snapshot_book::SnapshotBook,
@@ -49,7 +49,7 @@ impl BookSide {
 }
 
 /// One price level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Level {
     pub price: Decimal,
     pub size: Decimal,

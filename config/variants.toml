@@ -1,0 +1,12 @@
+# The detectors pmlive runs, each on every group of prints. Read by pmlive (`variants` in
+# pmlive.toml) and by the Python funnel estimate.
+#
+# tier1: c1 notional >= theta_depth x depth within 5 cents of the best ask before the trade
+#        c2 notional >= theta_vol x 24 h volume of the YES/NO pair
+#        c3 the market's category is one of `categories`
+#        c4 midpoint before the trade < p_max
+#        c5 impact_min <= |change of the midpoint in logits| <= impact_max
+
+[[detector]]
+id = "d1"
+tier1 = { theta_depth = 0.20, theta_vol = 0.02, categories = ["politics", "geopolitics"], p_max = 0.25, impact_min = 0.15, impact_max = 0.90 }

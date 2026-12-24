@@ -3,6 +3,7 @@
 [run]
 data_dir = "./pmlive-data"                      # engine_log/ and records/ go here
 fee_table = "config/fee_schedule_history.toml"   # dated fee fallback (§3.7)
+variants = "config/variants.toml"              # the detectors to run
 
 [endpoints]
 gamma = "https://gamma-api.polymarket.com"
@@ -47,4 +48,7 @@ book_ring_capacity = 256
 untrusted_alarm_after = "2m"
 volume_window = "24h"
 volume_slack = "10m"
+group_window = "250ms"        # shared by all detectors: each group is measured once
+depth_cents = 5
+post_book_wait = "2s"         # wait for a book update after a group's last trade
 metrics_interval = "60s"

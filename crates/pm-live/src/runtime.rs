@@ -25,7 +25,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures_util::FutureExt;
 use marcasite::{data::DataClient, ws::ReconnectingMarketChannelHandle};
-use pm_core::{archive::record::ConnSlotId, clock::SharedClock, fees::FeeTable};
+use pm_core::{archive::record::ConnSlotId, clock::SharedClock, fees::FeeTable, units::UtcMicros};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::mpsc,
     time::{self, MissedTickBehavior},
@@ -33,7 +34,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    action::{Action, RegistryHint},
+    action::{Action, Record, RegistryHint, RunInfo, RunMode},
     config::Config,
     engine::Engine,
     engine_log::EngineLogWriter,
@@ -44,6 +45,7 @@ use crate::{
         ws::{open_channel, run_slot},
     },
     sink::RecordSink,
+    variants::Variants,
 };
 
 /// Envelopes waiting for the engine; senders wait when it is full.
@@ -61,6 +63,41 @@ pub struct Sources {
     pub clob: Arc<dyn ClobFees>,
     /// The Data API client on the `data_bulk` budget.
     pub data_bulk: DataClient,
+}
+
+/// What a run is: its name, settings and mode.
+pub struct RunSetup {
+    pub run_id: String,
+    pub mode: RunMode,
+    pub config: Arc<Config>,
+    pub variants: Variants,
+    pub fee_table: FeeTable,
+}
+
+impl RunSetup {
+    /// The run's `runs` row.
+    ///
+    /// # Errors
+    ///
+    /// If the settings cannot be serialised.
+    pub fn info(&self, started_at: UtcMicros) -> Result<RunInfo> {
+        let config = serde_json::json!({
+            "pmlive": serde_json::to_value(&*self.config).context("serialising the config")?,
+            "variants": serde_json::to_value(&self.variants).context("serialising the variants")?,
+        });
+        Ok(RunInfo {
+            run_id: self.run_id.clone(),
+            started_at,
+            mode: self.mode,
+            code_version: env!("PMLIVE_CODE_VERSION").into(),
+            config_hash: hex(&Sha256::digest(config.to_string())),
+            config,
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What a run leaves behind.
@@ -208,14 +245,25 @@ async fn ticker(
 ///
 /// If a task failed, the engine hit an invariant, or the engine log could not be written.
 pub async fn run(
-    config: Arc<Config>,
-    run_id: &str,
+    setup: RunSetup,
     clock: SharedClock,
     sources: Sources,
-    fee_table: FeeTable,
-    sink: Box<dyn RecordSink>,
+    mut sink: Box<dyn RecordSink>,
     token: CancellationToken,
 ) -> Result<RunOutcome> {
+    let info = setup.info(clock.now())?;
+    tracing::info!(run_id = %info.run_id, code = %info.code_version, config = %info.config_hash, "starting");
+    sink.write(&Record::Run(Box::new(info)))
+        .context("could not store the run")?;
+    let RunSetup {
+        run_id,
+        config,
+        variants,
+        fee_table,
+        ..
+    } = setup;
+    let mut engine = Engine::new(config.engine.clone(), &run_id, variants.detectors)
+        .context("could not build the engine")?;
     let (events_tx, mut events) = mpsc::channel(EVENT_QUEUE);
     let (hints_tx, hints) = mpsc::unbounded_channel();
     let (backfill_tx, backfill_rx) = mpsc::unbounded_channel();
@@ -257,8 +305,7 @@ pub async fn run(
         ticker(clock.clone(), events_tx.clone(), token.child_token()),
     ));
 
-    let mut engine = Engine::new(config.engine.clone());
-    let mut log = EngineLogWriter::new(config.run.data_dir.join("engine_log"), run_id);
+    let mut log = EngineLogWriter::new(config.run.data_dir.join("engine_log"), &run_id);
     let mut executor = Executor {
         config: config.clone(),
         clock: clock.clone(),
@@ -332,7 +379,7 @@ pub async fn run(
     }
 
     tracing::info!("pmlive stopping");
-    if let Err(error) = executor.execute(engine.flush_metrics()) {
+    if let Err(error) = executor.execute(engine.finish()) {
         tracing::warn!(error = %format!("{error:#}"), "could not store the last metrics");
     }
     token.cancel();

@@ -19,6 +19,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 use super::*;
 use crate::{
+    detect::{MeasurementFlag, Tier1Outcome},
     engine::books::Distrust,
     engine_log::LogReader,
     event::Envelope,
@@ -96,6 +97,10 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
     let dir = tempfile::tempdir().unwrap();
     let config = Arc::new(config(&server, dir.path()));
     let engine_config = config.engine.clone();
+    let variants = Variants::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/variants.toml"),
+    )
+    .unwrap();
     let data = data_api().await;
     let sources = Sources {
         markets: Arc::new(OneMarket(Mutex::new(vec![gamma_market(
@@ -113,12 +118,17 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
     let sink = MemorySink::default();
     let token = CancellationToken::new();
     let clock: SharedClock = Arc::new(pm_core::clock::SystemClock);
-    let run = tokio::spawn(run(
+    let setup = RunSetup {
+        run_id: "r-test".into(),
+        mode: RunMode::Shadow,
         config,
-        "r-test",
+        variants: variants.clone(),
+        fee_table: table,
+    };
+    let run = tokio::spawn(run(
+        setup,
         clock,
         sources,
-        table,
         Box::new(sink.clone()),
         token.clone(),
     ));
@@ -187,6 +197,35 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
     send_books(&conn, 3000);
     sleep(Duration::from_millis(300)).await;
 
+    // A sweep of the best ask at today's times, the book it leaves, and a trade from 1970.
+    let now = chrono::Utc::now().timestamp_millis();
+    let market = pm_core::test_util::condition_id(1);
+    let trade = |price: &str, size: &str, tx: &str, at_ms: i64| {
+        json!({
+            "event_type": "last_trade_price", "asset_id": yes(1), "market": market,
+            "price": price, "size": size, "side": "BUY",
+            "timestamp": at_ms.to_string(), "transaction_hash": tx,
+        })
+        .to_string()
+    };
+    let asks = [("0.21", "1000"), ("0.24", "1000"), ("0.26", "1000")];
+    conn.send(&json!([book_json(&yes(1), &[("0.19", "500")], &asks, now)]).to_string());
+    conn.send(&trade("0.21", "1000", "0xa", now + 10));
+    conn.send(&trade("0.24", "500", "0xa", now + 11));
+    conn.send(
+        &price_change_json(
+            &[
+                (&yes(1), "0.21", "0", "SELL"),
+                (&yes(1), "0.24", "500", "SELL"),
+                (&yes(1), "0.22", "500", "BUY"),
+            ],
+            now + 12,
+        )
+        .to_string(),
+    );
+    conn.send(&trade("0.24", "10", "0xb", 4000));
+    sleep(Duration::from_millis(600)).await;
+
     token.cancel();
     let outcome = timeout(SHUTDOWN_LIMIT + TIMEOUT, run)
         .await
@@ -203,8 +242,11 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(envelopes.len() as u64, engine.seq());
-    let mut replay = Engine::new(engine_config.clone());
-    let mut second = Engine::new(engine_config);
+    let engine_like_the_run =
+        || Engine::new(engine_config.clone(), "r-test", variants.detectors.clone()).unwrap();
+    let mut replay = engine_like_the_run();
+    let mut second = engine_like_the_run();
+    let mut replayed = Vec::new();
     let mut saw = Vec::new();
     let mut resnapshots = 0;
     for envelope in envelopes {
@@ -221,6 +263,7 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
         let a = replay.step(envelope.clone()).unwrap();
         let b = second.step(envelope).unwrap();
         assert_eq!(a, b, "replays are deterministic");
+        replayed.extend(a.clone());
         resnapshots += a
             .iter()
             .filter(|action| matches!(action, Action::Resnapshot { .. }))
@@ -264,8 +307,64 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
         "trusted again on the snapshot"
     );
 
-    // Rows: the market and its fees, a complete (empty) backfill, and metrics.
+    // Rows: the run first, then exactly those of the replay, ids included.
     let records = sink.records();
+    let Record::Run(info) = &records[0] else {
+        panic!("the first row is the run, not {:?}", records[0]);
+    };
+    assert_eq!(
+        (info.run_id.as_str(), info.mode),
+        ("r-test", RunMode::Shadow)
+    );
+    assert_eq!(info.config["variants"]["detector"][0]["id"], "d1");
+    assert_eq!(info.config["pmlive"]["engine"]["group_window"], "250ms");
+    assert_eq!(info.config_hash.len(), 64);
+    assert!(!info.code_version.is_empty());
+    replayed.extend(replay.finish());
+    let rows = |records: Vec<&Record>| -> Vec<serde_json::Value> {
+        records
+            .into_iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect()
+    };
+    let replayed = replayed.iter().filter_map(|action| match action {
+        Action::Persist(record) => Some(record),
+        _ => None,
+    });
+    assert_eq!(
+        rows(records[1..].iter().collect()),
+        rows(replayed.collect())
+    );
+
+    // The sweep was queued, with both books; the stale trade was stored and stopped nothing.
+    let groups: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::PrintGroup {
+                measurement,
+                before_snapshot_id,
+                after_snapshot_id,
+                ..
+            } => Some((measurement, before_snapshot_id, after_snapshot_id)),
+            _ => None,
+        })
+        .collect();
+    let outcomes: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::Tier1Eval { eval, .. } => Some(eval.outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes, [Tier1Outcome::Queued, Tier1Outcome::Untrusted]);
+    let (sweep, before, after) = groups[0];
+    assert_eq!((sweep.n_prints, sweep.notional.value()), (2, 330.into()));
+    assert!(before.is_some() && after.is_some());
+    let (stale, before, after) = groups[1];
+    assert!(stale.has_flag(MeasurementFlag::StalePrint));
+    assert!(before.is_none() && after.is_none());
+
+    // And the market and its fees, a complete (empty) backfill, and metrics.
     assert!(records.iter().any(|r| matches!(r, crate::action::Record::MarketFees { fees, .. } if fees.source == pm_core::units::FeeSource::Gamma)));
     assert!(
         records

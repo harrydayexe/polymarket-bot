@@ -1,6 +1,6 @@
 # pm-live
 
-The live paper-trading system (components C2–C9 of the Phase 1 spec): library plus the `pmlive` binary. So far: C2 live ingest and the engine skeleton it feeds.
+The live paper-trading system (components C2–C9 of the Phase 1 spec): library plus the `pmlive` binary. So far: C2 live ingest, the engine it feeds, and Tier 1 detection (C3) on every group of prints.
 
 ## Shape
 
@@ -9,9 +9,11 @@ I/O tasks turn the outside world into `event::Envelope`s (`event_time` = exchang
 | Module | Contents |
 | --- | --- |
 | `config` | `pmlive.toml` (`config/pmlive.example.toml` at the repo root) |
+| `variants` | `variants.toml` (`config/variants.toml`): the detectors, which the Python funnel estimate also reads |
+| `ids` | `IdSource`: UUIDv7 from the engine's time and SHA-256(run id, record kind, sequence number), so a replay makes the same IDs |
 | `event` | `Envelope`, `Event`, `LiveMarket`, `BackfillPrint` |
 | `action` | `Action`, `Record` (rows C8 will store in Postgres), `Metric` |
-| `engine` | `Engine`; `books` (ring of versions + trust, §3.4; a YES/NO mirror check, not wired into the engine yet), `volume` (24 h pair volume with backfill merge, §3.6), `ordering` (price_change vs last_trade_price metric, D3) |
+| `engine` | `Engine`; `groups` (what is captured when a group of prints opens, closing it, waiting for the book after it, measuring it); `books` (ring of versions + trust, §3.4; a YES/NO mirror check, not wired into the engine yet), `volume` (24 h pair volume with backfill merge, §3.6), `ordering` (price_change vs last_trade_price metric, D3) |
 | `detect` | Tier 1 (C3), pure: `measure` turns a closed group and the books around it into a `Measurement`; `evaluate` checks one detector's c1–c5 on it and reads nothing else, so decisions can be recomputed from stored rows |
 | `ingest::ws` | One `ReconnectingMarketChannel` per slot (D11); pure `translate` of the C2 table |
 | `ingest::registry` | Gamma poll through pm-core `Registry`; fees gamma → clob → dated table (D13) |
@@ -21,11 +23,13 @@ I/O tasks turn the outside world into `event::Envelope`s (`event_time` = exchang
 
 Ownership: the registry task owns universe selection and fee resolution; the engine owns slot placement (`pm_core::market::TokenAssignment`) and issues `OpenSlot`/`Subscribe`/`Unsubscribe`/`CloseSlot`/`Resnapshot`. Anything in the engine that produces actions iterates ordered maps or sorted vectors, so replays are deterministic; keep it that way.
 
+Groups are closed and measured by timers, never by ticks: `step` fires due timers *before* it applies the event, so the current book is the book at that moment. The book before a group is captured when the group opens, because the ring may no longer hold it when the group closes. Times are cut to microseconds on entry (`Engine::accept`), which is what the engine log keeps.
+
 Observed live (18 Nov 2026) and relied on: `/v2/trades` ignores `start` without a user (backfill pages newest-first and filters); initial `book` snapshots carry the time of the book's last change (ring ages by receive time and keeps the newest version); unsubscribe + subscribe yields a fresh `book`; `new_market` arrives for every market on Polymarket with no tags (hints are coalesced, `new_market_min_gap`).
 
 ## Tests
 
-`detect` is checked against `fixtures/tier1/measurement.json`, which the Python research code also uses; change the fixture first, then both sides. Engine logic is tested through `step` with explicit times; slot translation on scripted streams on paused time; anything with real sockets (`pm_core::test_util::fake_ws`, wiremock) on real time with short timings, because the paused clock jumps while I/O is pending. `runtime::tests` runs the whole thing end to end and replays its engine log.
+`detect` is checked against `fixtures/tier1/measurement.json`, which the Python research code also uses; change the fixture first, then both sides. Engine logic is tested through `step` with explicit times; slot translation on scripted streams on paused time; anything with real sockets (`pm_core::test_util::fake_ws`, wiremock) on real time with short timings, because the paused clock jumps while I/O is pending. `runtime::tests` runs the whole thing end to end and checks that a replay of its engine log gives the rows it wrote.
 
 ## Code Style
 

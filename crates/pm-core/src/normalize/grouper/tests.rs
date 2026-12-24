@@ -121,7 +121,7 @@ fn golden_grouping_cases() {
         let mut grouper = Grouper::new(config).unwrap();
         let mut groups = vec![];
         for print in &prints {
-            groups.extend(grouper.push(print.clone()));
+            groups.extend(grouper.push(print.clone()).closed);
         }
         groups.extend(grouper.flush());
 
@@ -199,9 +199,15 @@ fn grouper() -> Grouper {
 #[test]
 fn groups_close_on_advance_not_before() {
     let mut g = grouper();
-    assert!(
-        g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50))
-            .is_empty()
+    assert_eq!(
+        g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50)),
+        Pushed {
+            closed: vec![],
+            joined: Some(Joined {
+                seq: 0,
+                opened: true
+            }),
+        }
     );
     assert!(g.advance(t(299)).is_empty());
     assert_eq!(g.open_groups(), 1);
@@ -210,7 +216,7 @@ fn groups_close_on_advance_not_before() {
     assert_eq!(closed[0].closed_at, t(300));
     // Noticed late, still stamped at the moment it closed.
     let mut g = grouper();
-    g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50));
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50));
     assert_eq!(g.advance(t(5000))[0].closed_at, t(300));
 }
 
@@ -220,8 +226,8 @@ fn conditions_are_grouped_separately() {
     let a = print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50);
     let mut b = print("1111", TakerSide::Buy, dec!(0.3), Some("b"), 10, 60);
     b.condition_id = ConditionId::new("0xc2");
-    g.push(a);
-    g.push(b);
+    let _ = g.push(a);
+    let _ = g.push(b);
     assert_eq!(g.open_groups(), 2);
     let closed = g.flush();
     assert_eq!(closed.len(), 2);
@@ -231,8 +237,8 @@ fn conditions_are_grouped_separately() {
 #[test]
 fn prints_without_a_hash_group_by_the_sweep_rule() {
     let mut g = grouper();
-    g.push(print("1111", TakerSide::Buy, dec!(0.2), None, 0, 50));
-    g.push(print("1111", TakerSide::Buy, dec!(0.2), None, 10, 60));
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.2), None, 0, 50));
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.2), None, 10, 60));
     let closed = g.flush();
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].n_prints(), 2);
@@ -242,7 +248,7 @@ fn prints_without_a_hash_group_by_the_sweep_rule() {
 #[test]
 fn an_earlier_exchange_time_does_not_join_by_the_sweep_rule() {
     let mut g = grouper();
-    g.push(print(
+    let _ = g.push(print(
         "1111",
         TakerSide::Buy,
         dec!(0.2),
@@ -250,14 +256,14 @@ fn an_earlier_exchange_time_does_not_join_by_the_sweep_rule() {
         100,
         150,
     ));
-    g.push(print("1111", TakerSide::Buy, dec!(0.3), Some("b"), 50, 160));
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.3), Some("b"), 50, 160));
     assert_eq!(g.flush().len(), 2);
 }
 
 #[test]
 fn time_going_backwards_is_counted_and_ignored() {
     let mut g = grouper();
-    g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 500));
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 500));
     assert!(g.advance(t(100)).is_empty());
     assert_eq!(g.stats().time_reversals, 1);
     assert_eq!(g.open_groups(), 1);
@@ -266,10 +272,10 @@ fn time_going_backwards_is_counted_and_ignored() {
 #[test]
 fn hashes_are_forgotten_after_the_retention() {
     let mut g = grouper();
-    g.push(print("1111", TakerSide::Buy, dec!(0.3), Some("a"), 0, 50));
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.3), Some("a"), 0, 50));
     g.advance(t(60_050));
     // Too late to recognise as a duplicate: it opens a group of its own.
-    let closed = g.push(print(
+    let pushed = g.push(print(
         "1222",
         TakerSide::Sell,
         dec!(0.7),
@@ -277,9 +283,45 @@ fn hashes_are_forgotten_after_the_retention() {
         0,
         60_100,
     ));
-    assert!(closed.is_empty());
+    assert!(pushed.closed.is_empty());
+    assert!(pushed.joined.is_some_and(|joined| joined.opened));
     assert_eq!(g.stats().late_cross_token_dups, 0);
     assert_eq!(g.flush().len(), 1);
+}
+
+#[test]
+fn a_push_says_which_group_the_print_went_into() {
+    let mut g = grouper();
+    let join = |seq, opened| Some(Joined { seq, opened });
+    let a = g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50));
+    assert_eq!(a.joined, join(0, true));
+    // By the sweep rule, then by hash.
+    let b = g.push(print("1111", TakerSide::Buy, dec!(0.3), Some("b"), 10, 60));
+    assert_eq!(b.joined, join(0, false));
+    let c = g.push(print("1111", TakerSide::Buy, dec!(0.1), Some("a"), 20, 70));
+    assert_eq!(c.joined, join(0, false));
+    // The same transaction on the sibling token is dropped.
+    let dup = g.push(print("1222", TakerSide::Sell, dec!(0.8), Some("a"), 0, 80));
+    assert_eq!(dup.joined, None);
+    // A print after the window closes the group and opens the next.
+    let next = g.push(print("1111", TakerSide::Buy, dec!(0.3), None, 900, 950));
+    assert_eq!(next.closed.len(), 1);
+    assert_eq!(next.joined, join(1, true));
+}
+
+#[test]
+fn forgetting_a_condition_drops_its_open_groups_and_hashes() {
+    let mut g = grouper();
+    let _ = g.push(print("1111", TakerSide::Buy, dec!(0.2), Some("a"), 0, 50));
+    let mut other = print("1111", TakerSide::Buy, dec!(0.3), Some("b"), 10, 60);
+    other.condition_id = ConditionId::new("0xc2");
+    let _ = g.push(other);
+    assert_eq!(g.forget(&ConditionId::new("0xc1")), 1);
+    assert_eq!(g.forget(&ConditionId::new("0xc1")), 0);
+    assert_eq!(g.open_groups(), 1);
+    // The transaction is new again, whichever token it is on.
+    let again = g.push(print("1222", TakerSide::Sell, dec!(0.8), Some("a"), 0, 80));
+    assert!(again.joined.is_some_and(|joined| joined.opened));
 }
 
 #[test]
@@ -341,13 +383,15 @@ fn arb_prints() -> impl Strategy<Value = Vec<NormalisedPrint>> {
     })
 }
 
+/// The closed groups, the grouper's counts, and what each push said about its print.
 fn run(
     prints: &[NormalisedPrint],
     extra_advances: &[(usize, i64)],
-) -> (Vec<PrintGroup>, GrouperStats) {
+) -> (Vec<PrintGroup>, GrouperStats, Vec<Option<Joined>>) {
     let advances: HashMap<usize, i64> = extra_advances.iter().copied().collect();
     let mut g = grouper();
     let mut groups = vec![];
+    let mut joins = vec![];
     for (i, p) in prints.iter().enumerate() {
         // An advance to any time up to this print's receive time, as a tick or a message
         // boundary would cause.
@@ -360,16 +404,18 @@ fn run(
             let at = (p.recv_ts - TimeDelta::milliseconds(back)).max(prev);
             groups.extend(g.advance(at));
         }
-        groups.extend(g.push(p.clone()));
+        let pushed = g.push(p.clone());
+        groups.extend(pushed.closed);
+        joins.push(pushed.joined);
     }
     groups.extend(g.flush());
-    (groups, g.stats())
+    (groups, g.stats(), joins)
 }
 
 proptest! {
     #[test]
     fn every_print_is_grouped_once_or_counted_as_a_duplicate(prints in arb_prints()) {
-        let (groups, stats) = run(&prints, &[]);
+        let (groups, stats, joins) = run(&prints, &[]);
         let mut seen: Vec<Decimal> = groups
             .iter()
             .flat_map(|g| g.prints.iter().map(|p| p.shares.value()))
@@ -386,6 +432,21 @@ proptest! {
             prop_assert!(g.prints.iter().all(|p| p.condition_id == g.condition_id));
             prop_assert!(g.vwap().is_some());
         }
+        // Each push names the one group its print is in, and says it opened exactly the group
+        // it is the first print of; a duplicate is in none.
+        prop_assert_eq!(joins.iter().filter(|j| j.is_none()).count() as u64, dropped);
+        for (print, joined) in prints.iter().zip(&joins) {
+            let holding: Vec<&PrintGroup> =
+                groups.iter().filter(|g| g.prints.contains(print)).collect();
+            match joined {
+                Some(joined) => {
+                    prop_assert_eq!(holding.len(), 1);
+                    prop_assert_eq!(holding[0].seq, joined.seq);
+                    prop_assert_eq!(holding[0].first_print() == print, joined.opened);
+                }
+                None => prop_assert!(holding.is_empty()),
+            }
+        }
     }
 
     #[test]
@@ -393,9 +454,10 @@ proptest! {
         prints in arb_prints(),
         advances in prop::collection::vec((0usize..60, 0i64..400), 0..30),
     ) {
-        let (plain, plain_stats) = run(&prints, &[]);
-        let (chunked, chunked_stats) = run(&prints, &advances);
+        let (plain, plain_stats, plain_joins) = run(&prints, &[]);
+        let (chunked, chunked_stats, chunked_joins) = run(&prints, &advances);
         prop_assert_eq!(plain, chunked);
         prop_assert_eq!(plain_stats, chunked_stats);
+        prop_assert_eq!(plain_joins, chunked_joins);
     }
 }

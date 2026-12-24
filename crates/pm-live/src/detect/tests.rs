@@ -164,7 +164,7 @@ fn golden_measurement_cases() {
                 exchange_ts: micros(p.exchange_ts),
                 recv_ts: micros(p.recv_ts),
             };
-            grouper.push(NormalisedPrint::new(&raw, &tokens).unwrap());
+            let _ = grouper.push(NormalisedPrint::new(&raw, &tokens).unwrap());
         }
         let groups = grouper.flush();
         assert_eq!(groups.len(), 1, "{name}: the prints are one group");
@@ -229,7 +229,7 @@ fn group(tokens: &MarketTokens) -> PrintGroup {
         recv_ts: t(50),
     };
     let mut grouper = Grouper::new(GrouperConfig::default()).unwrap();
-    grouper.push(NormalisedPrint::new(&raw, tokens).unwrap());
+    let _ = grouper.push(NormalisedPrint::new(&raw, tokens).unwrap());
     grouper.flush().remove(0)
 }
 

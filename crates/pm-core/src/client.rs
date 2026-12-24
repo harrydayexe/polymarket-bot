@@ -14,13 +14,13 @@ use marcasite::{
     HttpClient, Polymarket, RateLimit, RetryPolicy, data::DataClient, geoblock::GeoblockClient,
     ws::MarketChannelBuilder,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{invariant, invariant::InvariantViolation};
 
 /// Base URLs of the services the system uses.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Endpoints {
     /// Gamma API: markets, events, tags.
@@ -115,7 +115,7 @@ pub fn build_clients(
 
 /// Settings of the live system's HTTP clients (`[http]` in its config): shared timeouts, user
 /// agent and retries, and the three request budgets of D12.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConfig {
     /// Whole-request timeout.

@@ -13,6 +13,6 @@ pub mod grouper;
 pub mod pair_volume;
 pub mod print;
 
-pub use grouper::{GroupFlag, Grouper, GrouperConfig, GrouperStats, PrintGroup};
+pub use grouper::{GroupFlag, Grouper, GrouperConfig, GrouperStats, Joined, PrintGroup, Pushed};
 pub use pair_volume::PairVolume;
 pub use print::{NormaliseError, NormalisedPrint, Outcome, RawPrint, TakerSide, TxHash};

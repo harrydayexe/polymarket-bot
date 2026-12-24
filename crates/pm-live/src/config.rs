@@ -8,12 +8,13 @@ use std::{
 use pm_core::{
     client::{Endpoints, HttpConfig},
     market::{RegistryConfig, SelectionRules},
+    normalize::GrouperConfig,
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// The whole config file.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+/// The whole config file. Serialised into the `runs` row, so it must never hold a secret.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub run: RunConfig,
@@ -24,13 +25,15 @@ pub struct Config {
 }
 
 /// Where the run keeps its files.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
     /// Holds `engine_log/` and `records/`.
     pub data_dir: PathBuf,
     /// The dated fee table (§3.7).
     pub fee_table: PathBuf,
+    /// The detectors to run ([crate::variants::Variants]).
+    pub variants: PathBuf,
 }
 
 impl Default for RunConfig {
@@ -38,12 +41,13 @@ impl Default for RunConfig {
         Self {
             data_dir: PathBuf::from("./pmlive-data"),
             fee_table: PathBuf::from("config/fee_schedule_history.toml"),
+            variants: PathBuf::from("config/variants.toml"),
         }
     }
 }
 
 /// `[ingest]`: universe, registry, websocket connections and backfill (C2).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IngestConfig {
     /// Gamma tag slugs of the universe; the same as the archiver's.
@@ -136,6 +140,15 @@ pub struct EngineConfig {
     /// Prints kept beyond the window for late queries.
     #[serde(with = "humantime_serde")]
     pub volume_slack: Duration,
+    /// Largest exchange-time gap within a group of prints, and the receive-time quiet period
+    /// that closes one (§3.3).
+    #[serde(with = "humantime_serde")]
+    pub group_window: Duration,
+    /// How far above the best ask a group's depth reaches, in cents.
+    pub depth_cents: Decimal,
+    /// How long a closed group waits for a book update stamped at or after its last trade.
+    #[serde(with = "humantime_serde")]
+    pub post_book_wait: Duration,
     /// How often counters are written as metrics.
     #[serde(with = "humantime_serde")]
     pub metrics_interval: Duration,
@@ -147,6 +160,15 @@ pub struct EngineConfig {
     pub resnapshot_after_decode_error: Duration,
 }
 
+impl EngineConfig {
+    pub fn grouper_config(&self) -> GrouperConfig {
+        GrouperConfig {
+            window: self.group_window,
+            ..GrouperConfig::default()
+        }
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         let ingest = IngestConfig::default();
@@ -156,6 +178,9 @@ impl Default for EngineConfig {
             untrusted_alarm_after: Duration::from_secs(120),
             volume_window: Duration::from_hours(24),
             volume_slack: Duration::from_secs(600),
+            group_window: Duration::from_millis(250),
+            depth_cents: Decimal::from(5),
+            post_book_wait: Duration::from_secs(2),
             metrics_interval: Duration::from_secs(60),
             tokens_per_connection: ingest.tokens_per_connection,
             resnapshot_after_decode_error: ingest.resnapshot_after_decode_error,
@@ -242,6 +267,8 @@ impl Config {
             engine.untrusted_alarm_after,
             engine.book_ring_window,
             engine.volume_window,
+            engine.group_window,
+            engine.post_book_wait,
             engine.metrics_interval,
         ];
         if positive.iter().any(Duration::is_zero) {
@@ -255,6 +282,12 @@ impl Config {
         }
         if engine.book_ring_capacity == 0 {
             return invalid("engine.book_ring_capacity is positive");
+        }
+        if engine.group_window > engine.grouper_config().dedup_retention {
+            return invalid("engine.group_window exceeds how long transactions are remembered");
+        }
+        if engine.depth_cents <= Decimal::ZERO {
+            return invalid("engine.depth_cents is positive");
         }
         if !matches!(self.endpoints.ws.scheme(), "ws" | "wss") {
             return invalid("endpoints.ws must be a ws:// or wss:// URL");
@@ -309,12 +342,26 @@ mod tests {
             parse("[http]\ndata_bulk_rps = 9\n"),
             Err(ConfigError::Invalid(_))
         ));
+        for engine in [
+            "group_window = \"0s\"",
+            "group_window = \"2m\"",
+            "post_book_wait = \"0s\"",
+            "depth_cents = 0",
+        ] {
+            assert!(
+                matches!(
+                    parse(&format!("[engine]\n{engine}\n")),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{engine}"
+            );
+        }
     }
 
     #[test]
     fn the_example_config_loads() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/pmlive.example.toml");
         let config = Config::load(&path).unwrap();
-        assert_eq!(config.ingest.category_tags, ["politics", "geopolitics"]);
+        assert_eq!(config, Config::default(), "the example shows the defaults");
     }
 }

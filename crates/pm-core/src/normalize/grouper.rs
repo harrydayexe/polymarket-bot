@@ -148,6 +148,26 @@ impl PrintGroup {
     }
 }
 
+/// The group a pushed print went into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Joined {
+    /// The group's [PrintGroup::seq].
+    pub seq: u64,
+    /// Whether the print opened it.
+    pub opened: bool,
+}
+
+/// What [Grouper::push] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct Pushed {
+    /// The groups due to close by the print's receive time, oldest closing time first. They
+    /// closed before the print was added.
+    pub closed: Vec<PrintGroup>,
+    /// `None` if the print was dropped as a duplicate from the sibling token.
+    pub joined: Option<Joined>,
+}
+
 /// Counts of duplicates the grouper dropped after their group had closed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrouperStats {
@@ -265,9 +285,16 @@ impl Grouper {
         closed
     }
 
+    /// Drops everything held for a condition, such as a market no longer tracked: its open
+    /// groups never close. Returns how many there were.
+    pub fn forget(&mut self, condition: &ConditionId) -> usize {
+        self.conditions
+            .remove(condition)
+            .map_or(0, |state| state.open.len())
+    }
+
     /// Adds a print received at its `recv_ts`, after closing the groups due by then.
-    /// Returns those closed groups.
-    pub fn push(&mut self, print: NormalisedPrint) -> Vec<PrintGroup> {
+    pub fn push(&mut self, print: NormalisedPrint) -> Pushed {
         let closed = self.advance(print.recv_ts);
         let now = self.now.unwrap_or(print.recv_ts);
         let state = self
@@ -295,14 +322,20 @@ impl Grouper {
                         self.stats.late_direction_conflicts += u64::from(conflict);
                     }
                 }
-                return closed;
+                return Pushed {
+                    closed,
+                    joined: None,
+                };
             }
             if let Some(g) = open {
                 if g.group.outcome != print.outcome {
                     note_conflict(&mut g.group);
                 }
                 join(g, print, now);
-                return closed;
+                return Pushed {
+                    closed,
+                    joined: Some(Joined { seq, opened: false }),
+                };
             }
         }
 
@@ -315,11 +348,11 @@ impl Grouper {
                 && gap <= window
                 && print.price >= last.price
         });
-        let seq = match sweep {
+        let joined = match sweep {
             Some(g) => {
                 let seq = g.group.seq;
                 join(g, print.clone(), now);
-                seq
+                Joined { seq, opened: false }
             }
             None => {
                 let seq = self.next_seq;
@@ -341,7 +374,7 @@ impl Grouper {
                 });
                 let g = state.open.last_mut().expect("just pushed");
                 join(g, print.clone(), now);
-                seq
+                Joined { seq, opened: true }
             }
         };
         if let Some(hash) = print.tx_hash {
@@ -350,12 +383,15 @@ impl Grouper {
                 SeenHash {
                     token: print.printed_token,
                     outcome: print.outcome,
-                    group_seq: seq,
+                    group_seq: joined.seq,
                     last_seen_recv: now,
                 },
             );
         }
-        closed
+        Pushed {
+            closed,
+            joined: Some(joined),
+        }
     }
 
     /// Moves the grouper's time to `at`, or keeps it (and counts a reversal) if `at` is

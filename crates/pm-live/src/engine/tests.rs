@@ -11,6 +11,7 @@ use rust_decimal_macros::dec;
 use super::*;
 use crate::{
     config::EngineConfig,
+    detect::Tier1Config,
     event::BackfillPrint,
     test_support::{book, condition, live_market, no, price_change, trade, yes},
 };
@@ -18,33 +19,45 @@ use crate::{
 const SEC: i64 = 1000;
 const HOUR: i64 = 3_600_000;
 
-struct Harness {
-    engine: Engine,
+pub(super) struct Harness {
+    pub engine: Engine,
 }
 
-fn slot() -> ConnSlotId {
+/// Detector `d1`.
+pub(super) fn d1() -> Detector {
+    Detector {
+        id: "d1".into(),
+        tier1: Tier1Config::default(),
+    }
+}
+
+pub(super) fn slot() -> ConnSlotId {
     ConnSlotId::new("c-0001")
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::with(|_| {})
     }
 
-    fn with(edit: impl FnOnce(&mut EngineConfig)) -> Self {
+    pub fn with(edit: impl FnOnce(&mut EngineConfig)) -> Self {
         let mut config = EngineConfig::default();
         edit(&mut config);
+        Self::with_detectors(config, vec![d1()])
+    }
+
+    pub fn with_detectors(config: EngineConfig, detectors: Vec<Detector>) -> Self {
         Self {
-            engine: Engine::new(config),
+            engine: Engine::new(config, "r-test", detectors).unwrap(),
         }
     }
 
-    fn feed(&mut self, at_ms: i64, event: Event) -> Vec<Action> {
+    pub fn feed(&mut self, at_ms: i64, event: Event) -> Vec<Action> {
         let envelope = self.engine.accept(Stamped::at(t(at_ms), event));
         self.engine.step(envelope).unwrap()
     }
 
-    fn add(&mut self, at_ms: i64, markets: &[u8]) -> Vec<Action> {
+    pub fn add(&mut self, at_ms: i64, markets: &[u8]) -> Vec<Action> {
         let add = markets.iter().map(|&n| live_market(n)).collect();
         self.feed(
             at_ms,
@@ -56,7 +69,7 @@ impl Harness {
         )
     }
 
-    fn up(&mut self, at_ms: i64, tokens: &[TokenId]) -> Vec<Action> {
+    pub fn up(&mut self, at_ms: i64, tokens: &[TokenId]) -> Vec<Action> {
         self.feed(
             at_ms,
             Event::ConnUp {
@@ -91,7 +104,7 @@ impl Harness {
     }
 }
 
-fn persisted(actions: &[Action]) -> Vec<&Record> {
+pub(super) fn persisted(actions: &[Action]) -> Vec<&Record> {
     actions
         .iter()
         .filter_map(|a| match a {
@@ -101,7 +114,7 @@ fn persisted(actions: &[Action]) -> Vec<&Record> {
         .collect()
 }
 
-fn metrics<'a>(actions: &'a [Action], name: &str) -> Vec<&'a Metric> {
+pub(super) fn metrics<'a>(actions: &'a [Action], name: &str) -> Vec<&'a Metric> {
     persisted(actions)
         .into_iter()
         .filter_map(|r| match r {
