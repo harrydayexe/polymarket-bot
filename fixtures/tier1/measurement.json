@@ -1,0 +1,2576 @@
+{
+  "schema": "tier1-measurement.v1",
+  "description": "Golden cases for the Tier 1 measurement of one group of prints and the evaluation of conditions c1\u2013c5 (crates/pm-live/docs/m3-plan.md, sections 2 and 3). Shared by the Rust detector (pm-live) and the Python research code.",
+  "conventions": {
+    "times": "Integer microseconds since the Unix epoch, UTC.",
+    "decimals": "Strings; compare as decimal numbers, not as text. Rounded half-even to 6 places.",
+    "floats": "JSON numbers; compare within 1e-9.",
+    "books": "Levels are [price, size]. Always the bought token's own book. A null book does not exist.",
+    "prints": "Raw prints in arrival order, all of one group (window 250 ms). A print whose tx was already seen on the market's other token is dropped.",
+    "tags": "The market's tags. category is geopolitics if tagged so, else politics if tagged so, else null.",
+    "context": "What the engine captured around the group. stale_print, like no_post_update, becomes a flag of the measurement.",
+    "depth5c_before": "Sum of size x price over before-book asks priced <= best ask + depth_cents. 0 with no asks; null with no before book.",
+    "impact": "impact_logit = logit(mid_after) - logit(mid_before); impact_cents = (mid_after - mid_before) x 100. Null if either midpoint is undefined.",
+    "flags": "In the order direction_conflict, no_post_update, stale_print.",
+    "conditions": "c1..c5, null where it could not be evaluated; evaluated whatever the outcome. c1: notional >= theta_depth x depth5c_before. c2: notional >= theta_vol x vol24h (null if stale_print). c3: category is in the detector's categories. c4: mid_before < p_max. c5: impact_min <= |impact_logit| <= impact_max.",
+    "outcome": "First match: untrusted; no_pre_book; failed (a false condition, unless only c5 and because |impact_logit| > impact_max); one_sided_book (a null condition); over_upper_bound; queued."
+  },
+  "market": {
+    "condition_id": "0xc1",
+    "event_id": "77",
+    "yes": "1111",
+    "no": "1222"
+  },
+  "config": {
+    "window_ms": 250,
+    "dedup_retention_ms": 60000,
+    "depth_cents": "5"
+  },
+  "detectors": {
+    "d1": {
+      "theta_depth": "0.20",
+      "theta_vol": "0.02",
+      "categories": [
+        "politics",
+        "geopolitics"
+      ],
+      "p_max": "0.25",
+      "impact_min": 0.15,
+      "impact_max": 0.9
+    },
+    "d1_loose": {
+      "theta_depth": "0.10",
+      "theta_vol": "0.02",
+      "categories": [
+        "politics",
+        "geopolitics"
+      ],
+      "p_max": "0.25",
+      "impact_min": 0.15,
+      "impact_max": 0.9
+    }
+  },
+  "cases": [
+    {
+      "name": "worked_example",
+      "note": "A two-level sweep in one transaction that passes all five conditions.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sell_yes_is_a_buy_of_no",
+      "note": "SELL YES at 0.82 is a buy of NO at 0.18; depth, mids and c4 use the NO book.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "SELL",
+          "price": "0.82",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.17",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.19",
+              "1000"
+            ],
+            [
+              "0.22",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.2",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.22",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1222",
+          "outcome": "No",
+          "side_ws": "SELL",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "360",
+          "vwap": "0.18",
+          "mid_before": "0.18",
+          "mid_after": "0.21",
+          "best_bid_before": "0.17",
+          "best_ask_before": "0.19",
+          "depth5c_before": "410",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.1914220746244899,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "notional_just_below_the_depth_threshold",
+      "note": "Notional is 0.199 of the depth, so only c1 fails.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.2",
+          "size": "995",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.18",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.2",
+              "5000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.21",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.23",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "5000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "995",
+          "notional": "199",
+          "vwap": "0.2",
+          "mid_before": "0.19",
+          "mid_after": "0.22",
+          "best_bid_before": "0.18",
+          "best_ask_before": "0.2",
+          "depth5c_before": "1000",
+          "vol24h": "5000",
+          "vol_window_complete": true,
+          "impact_logit": 0.18434380217472235,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              false,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "notional_at_the_depth_threshold",
+      "note": "Notional is exactly 0.20 of the depth: c1 is inclusive.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.2",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.18",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.2",
+              "5000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.21",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.23",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "5000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "1000",
+          "notional": "200",
+          "vwap": "0.2",
+          "mid_before": "0.19",
+          "mid_after": "0.22",
+          "best_bid_before": "0.18",
+          "best_ask_before": "0.2",
+          "depth5c_before": "1000",
+          "vol24h": "5000",
+          "vol_window_complete": true,
+          "impact_logit": 0.18434380217472235,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "mid_before_exactly_p_max",
+      "note": "A midpoint of exactly 0.25 fails c4, which is strict.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.26",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.24",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.28",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.3",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "520",
+          "vwap": "0.26",
+          "mid_before": "0.25",
+          "mid_after": "0.29",
+          "best_bid_before": "0.24",
+          "best_ask_before": "0.26",
+          "depth5c_before": "260",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.20322824161326802,
+          "impact_cents": "4",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              true,
+              true,
+              true,
+              false,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "impact_below_the_minimum",
+      "note": "An impact of about 0.14 logits fails c5.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.201",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.199",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.201",
+              "2000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.222",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.224",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "402",
+          "vwap": "0.201",
+          "mid_before": "0.2",
+          "mid_after": "0.223",
+          "best_bid_before": "0.199",
+          "best_ask_before": "0.201",
+          "depth5c_before": "402",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.13802578221236206,
+          "impact_cents": "2.3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              false
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "impact_above_the_maximum",
+      "note": "Only the upper impact bound fails: over_upper_bound, not failed.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "2000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.38",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.4",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "420",
+          "vwap": "0.21",
+          "mid_before": "0.2",
+          "mid_after": "0.39",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "420",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.9389821430762257,
+          "impact_cents": "19",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "over_upper_bound",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              false
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "impact_above_the_maximum_and_volume_too_large",
+      "note": "Impact over the maximum does not excuse a failing c2.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "2000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.38",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.4",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "100000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "420",
+          "vwap": "0.21",
+          "mid_before": "0.2",
+          "mid_after": "0.39",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "420",
+          "vol24h": "100000",
+          "vol_window_complete": true,
+          "impact_logit": 0.9389821430762257,
+          "impact_cents": "19",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              true,
+              false,
+              true,
+              true,
+              false
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "market_not_in_a_category",
+      "note": "A market tagged neither politics nor geopolitics fails c3.",
+      "tags": [
+        "sports"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": null,
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              true,
+              true,
+              false,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "asks_empty_before",
+      "note": "No asks before the trade: depth is 0 so c1 passes, and there is no midpoint.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": []
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": null,
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": null,
+          "depth5c_before": "0",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": null,
+          "impact_cents": null,
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "one_sided_book",
+            "conditions": [
+              true,
+              true,
+              true,
+              null,
+              null
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "asks_empty_after",
+      "note": "No asks after the trade: c4 is still evaluated, c5 cannot be.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": []
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": null,
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": null,
+          "impact_cents": null,
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "one_sided_book",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              null
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "one_sided_and_volume_too_large",
+      "note": "A condition that is false wins over one that cannot be evaluated.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": []
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "100000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": null,
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "100000",
+          "vol_window_complete": true,
+          "impact_logit": null,
+          "impact_cents": null,
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              true,
+              false,
+              true,
+              true,
+              null
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "no_before_book",
+      "note": "Without a before book c1, c4 and c5 cannot be evaluated.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": null,
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": null,
+          "mid_after": "0.23",
+          "best_bid_before": null,
+          "best_ask_before": null,
+          "depth5c_before": null,
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": null,
+          "impact_cents": null,
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "no_pre_book",
+            "conditions": [
+              null,
+              true,
+              true,
+              null,
+              null
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "untrusted_and_no_before_book",
+      "note": "untrusted is checked before no_pre_book.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": null,
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": false,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": null,
+          "mid_after": "0.23",
+          "best_bid_before": null,
+          "best_ask_before": null,
+          "depth5c_before": null,
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": null,
+          "impact_cents": null,
+          "trusted": false,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "untrusted",
+            "conditions": [
+              null,
+              true,
+              true,
+              null,
+              null
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "untrusted_with_books",
+      "note": "All five conditions hold, but the book was untrusted.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": false,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": false,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "untrusted",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "volume_window_incomplete",
+      "note": "An incomplete volume window is evaluated normally and stays visible.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": false
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": false,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "two_detectors",
+      "note": "Notional is 0.15 of the depth: one measurement, two results.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.2",
+          "size": "750",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.18",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.2",
+              "5000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.21",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.23",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "5000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "750",
+          "notional": "150",
+          "vwap": "0.2",
+          "mid_before": "0.19",
+          "mid_after": "0.22",
+          "best_bid_before": "0.18",
+          "best_ask_before": "0.2",
+          "depth5c_before": "1000",
+          "vol24h": "5000",
+          "vol_window_complete": true,
+          "impact_logit": 0.18434380217472235,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "failed",
+            "conditions": [
+              false,
+              true,
+              true,
+              true,
+              true
+            ]
+          },
+          {
+            "detector": "d1_loose",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "both_category_tags",
+      "note": "With both tags the category is geopolitics.",
+      "tags": [
+        "politics",
+        "geopolitics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "geopolitics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "no_update_after_the_trade",
+      "note": "The after book had no update past the last trade: flagged, still evaluated.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": true,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": [
+            "no_post_update"
+          ]
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "stale_print",
+      "note": "A stale print is untrusted and its 24 h volume is not usable, so c2 is null.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.24",
+          "size": "500",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000003000,
+          "recv_ts": 1790000000053000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": false,
+        "no_post_update": false,
+        "stale_print": true,
+        "vol24h": "0",
+        "vol_window_complete": false
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000003000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000053000,
+          "closed_at": 1790000000303000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "330",
+          "vwap": "0.22",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "0",
+          "vol_window_complete": false,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": false,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": [
+            "stale_print"
+          ]
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "untrusted",
+            "conditions": [
+              true,
+              null,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "price_falls",
+      "note": "The midpoint falls; c5 uses the absolute impact.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "2000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.16",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.18",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "420",
+          "vwap": "0.21",
+          "mid_before": "0.2",
+          "mid_after": "0.17",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "420",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": -0.19933290262049108,
+          "impact_cents": "-3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate_on_the_other_token",
+      "note": "The same transaction reported on the sibling token is dropped and counted.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1222",
+          "side": "BUY",
+          "price": "0.79",
+          "size": "2000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000002000,
+          "recv_ts": 1790000000052000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000000000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000050000,
+          "closed_at": 1790000000300000,
+          "n_prints": 1,
+          "shares": "2000",
+          "notional": "420",
+          "vwap": "0.21",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 1,
+          "direction_conflict": 1,
+          "flags": [
+            "direction_conflict"
+          ]
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "buys_and_sells_of_one_outcome",
+      "note": "BUY YES then SELL NO both buy YES and form one group.",
+      "tags": [
+        "politics"
+      ],
+      "prints": [
+        {
+          "token": "1111",
+          "side": "BUY",
+          "price": "0.21",
+          "size": "1000",
+          "tx": "0xa1",
+          "exchange_ts": 1790000000000000,
+          "recv_ts": 1790000000050000
+        },
+        {
+          "token": "1222",
+          "side": "SELL",
+          "price": "0.78",
+          "size": "500",
+          "tx": "0xa2",
+          "exchange_ts": 1790000000100000,
+          "recv_ts": 1790000000150000
+        }
+      ],
+      "context": {
+        "before": {
+          "bids": [
+            [
+              "0.19",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.21",
+              "1000"
+            ],
+            [
+              "0.24",
+              "1000"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "after": {
+          "bids": [
+            [
+              "0.22",
+              "500"
+            ]
+          ],
+          "asks": [
+            [
+              "0.24",
+              "500"
+            ],
+            [
+              "0.26",
+              "1000"
+            ]
+          ]
+        },
+        "trusted": true,
+        "no_post_update": false,
+        "stale_print": false,
+        "vol24h": "10000",
+        "vol_window_complete": true
+      },
+      "expected": {
+        "measurement": {
+          "category": "politics",
+          "bought_token": "1111",
+          "outcome": "Yes",
+          "side_ws": "BUY",
+          "tx_hashes": [
+            "0xa1",
+            "0xa2"
+          ],
+          "first_exchange_ts": 1790000000000000,
+          "last_exchange_ts": 1790000000100000,
+          "first_recv_ts": 1790000000050000,
+          "last_recv_ts": 1790000000150000,
+          "closed_at": 1790000000400000,
+          "n_prints": 2,
+          "shares": "1500",
+          "notional": "320",
+          "vwap": "0.213333",
+          "mid_before": "0.2",
+          "mid_after": "0.23",
+          "best_bid_before": "0.19",
+          "best_ask_before": "0.21",
+          "depth5c_before": "710",
+          "vol24h": "10000",
+          "vol_window_complete": true,
+          "impact_logit": 0.17798315519535635,
+          "impact_cents": "3",
+          "trusted": true,
+          "dup_cross_token": 0,
+          "direction_conflict": 0,
+          "flags": []
+        },
+        "evals": [
+          {
+            "detector": "d1",
+            "outcome": "queued",
+            "conditions": [
+              true,
+              true,
+              true,
+              true,
+              true
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

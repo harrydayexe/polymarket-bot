@@ -12,6 +12,7 @@
 //! | [event] | Envelopes and the events the engine consumes |
 //! | [action] | What the engine asks the I/O side to do, and the rows it stores |
 //! | [engine] | The engine: books and trust, registry view and slots, rolling volume, timers |
+//! | [detect] | Tier 1 (C3): measuring a group of prints and evaluating the conditions on it |
 //! | [ingest] | Websocket slots, the registry poll with fees, the volume backfill |
 //! | [engine_log] | Hourly JSONL log of every envelope, compressed when the hour closes |
 //! | [sink] | Where persisted rows go until the Postgres writer (C8) exists |
@@ -19,6 +20,7 @@
 
 pub mod action;
 pub mod config;
+pub mod detect;
 pub mod engine;
 pub mod engine_log;
 pub mod event;

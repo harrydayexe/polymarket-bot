@@ -25,6 +25,12 @@ doc:
 test *args:
     cargo test --all-features {{ args }}
 
+# Benchmark Tier 1's latency; fails if the p99 reaches 1 ms
+[group("test")]
+[unix]
+bench:
+    cargo bench --bench tier1
+
 # Lint with clippy, treating warnings as errors
 [group("lint")]
 [unix]

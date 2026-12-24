@@ -4,7 +4,7 @@ Golden test files shared by the Rust, OCaml and Python code. A change to a contr
 
 | Folder | Contract | Used by |
 | --- | --- | --- |
-| `tier1/` | §3 shared definitions: normalising prints, grouping, Tier 1 measurement | `pm-core` (`normalize::grouper` tests), C3, P2 |
+| `tier1/` | §3 shared definitions: normalising and grouping prints (`grouping.json`); the Tier 1 measurement and the c1–c5 evaluation (`measurement.json`) | `pm-core` (`normalize::grouper` tests), `pm-live` (`detect` tests, `measurement.json`), C3, P2 |
 | `scoring/` | The C5 score formula | C5, P2 (not yet written) |
 | `protocol/` | Strategy protocol v1 messages | C6, O1 (not yet written) |
 | `books/` | §3.4 YES/NO books are mirrors (`mirror_yes_no.json`, a live pair) | `pm-live` (`engine::books` tests), C3 |
