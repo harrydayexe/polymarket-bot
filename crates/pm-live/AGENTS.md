@@ -1,6 +1,6 @@
 # pm-live
 
-The live paper-trading system (components C2–C9 of the Phase 1 spec): library plus the `pmlive` binary. So far: C2 live ingest, the engine it feeds, and Tier 1 detection (C3) on every group of prints.
+The live paper-trading system (components C2–C9 of the Phase 1 spec): library plus the `pmlive` binary. So far: C2 live ingest, the engine it feeds, Tier 1 detection (C3) on every group of prints, and forward marks of the candidates. Installing and operating it: `README.md` and `deploy/pmlive.service`.
 
 ## Shape
 
@@ -13,17 +13,23 @@ I/O tasks turn the outside world into `event::Envelope`s (`event_time` = exchang
 | `ids` | `IdSource`: UUIDv7 from the engine's time and SHA-256(run id, record kind, sequence number), so a replay makes the same IDs |
 | `event` | `Envelope`, `Event`, `LiveMarket`, `BackfillPrint` |
 | `action` | `Action`, `Record` (rows C8 will store in Postgres), `Metric` |
-| `engine` | `Engine`; `groups` (what is captured when a group of prints opens, closing it, waiting for the book after it, measuring it); `books` (ring of versions + trust, §3.4; a YES/NO mirror check, not wired into the engine yet), `volume` (24 h pair volume with backfill merge, §3.6), `ordering` (price_change vs last_trade_price metric, D3) |
+| `engine` | `Engine`; `groups` (what is captured when a group of prints opens, closing it, waiting for the book after it, measuring it); `marks` (forward marks of candidates, and the resolutions they wait for); `books` (ring of versions + trust, §3.4; a YES/NO mirror check, not wired into the engine yet), `volume` (24 h pair volume with backfill merge, §3.6), `ordering` (price_change vs last_trade_price metric, D3) |
 | `detect` | Tier 1 (C3), pure: `measure` turns a closed group and the books around it into a `Measurement`; `evaluate` checks one detector's c1–c5 on it and reads nothing else, so decisions can be recomputed from stored rows |
 | `ingest::ws` | One `ReconnectingMarketChannel` per slot (D11); pure `translate` of the C2 table |
 | `ingest::registry` | Gamma poll through pm-core `Registry`; fees gamma → clob → dated table (D13) |
 | `ingest::backfill` | `/v2/trades` per ≤ 20 conditions on the `data_bulk` budget (D12) |
+| `ingest::resolutions` | `/v2/resolutions` for markets with a pending resolution mark, ≤ 20 per request, on the `data_bulk` budget |
+| `engine_log` | Writer, reader, and deletion of hours past `engine_log_retention` |
 | `sink` | `Persist` rows to `<data_dir>/records/<run_id>.jsonl` until C8 |
 | `runtime` | Wiring, engine loop, executor, supervision, shutdown |
 
 Ownership: the registry task owns universe selection and fee resolution; the engine owns slot placement (`pm_core::market::TokenAssignment`) and issues `OpenSlot`/`Subscribe`/`Unsubscribe`/`CloseSlot`/`Resnapshot`. Anything in the engine that produces actions iterates ordered maps or sorted vectors, so replays are deterministic; keep it that way.
 
-Groups are closed and measured by timers, never by ticks: `step` fires due timers *before* it applies the event, so the current book is the book at that moment. The book before a group is captured when the group opens, because the ring may no longer hold it when the group closes. Times are cut to microseconds on entry (`Engine::accept`), which is what the engine log keeps.
+Groups are closed and measured by timers, never by ticks: `step` fires due timers *before* it applies the event, so the current book is the book at that moment. The book before a group is captured when the group opens, because the ring may no longer hold it when the group closes. Marks are timers too; one that falls in a silence of over 5 s (no ticks: the process was stopped) is `untrusted`, and a missed mark is never filled in from later data. So tests that jump past a mark's time get `untrusted`: tick just before it.
+
+A resolution's payouts come by outcome index, `[outcome 0, outcome 1]`, which is not always YES first: read them through `LiveMarket::outcome_order`.
+
+Times are cut to microseconds on entry (`Engine::accept`), which is what the engine log keeps.
 
 Observed live (18 Nov 2026) and relied on: `/v2/trades` ignores `start` without a user (backfill pages newest-first and filters); initial `book` snapshots carry the time of the book's last change (ring ages by receive time and keeps the newest version); unsubscribe + subscribe yields a fresh `book`; `new_market` arrives for every market on Polymarket with no tags (hints are coalesced, `new_market_min_gap`).
 

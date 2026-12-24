@@ -158,7 +158,7 @@ impl Measurement {
 
 /// A level's price; `None` (as for a missing level) if it is outside [0, 1], which only a
 /// corrupt book holds.
-fn price_of(level: Option<Level>) -> Option<Price> {
+pub(crate) fn price_of(level: Option<Level>) -> Option<Price> {
     Price::new(level?.price).ok().map(Price::rounded)
 }
 

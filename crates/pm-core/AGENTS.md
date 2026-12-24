@@ -7,7 +7,7 @@ Shared Rust library for the archiver and the live paper-trading system (componen
 | `book` | `OrderBook` rebuilt from `book`/`price_change`; `depth_within`, `walk`, `mid` |
 | `clock` | `Clock`, `SharedClock`, `SystemClock`; `TokioClock` (feature `test-util`) |
 | `random` | `RandomSource`, `SystemRandom`, `SeededRandom` (ChaCha20); `ScriptedRandom` (feature `test-util`) |
-| `market` | `MarketInfo`, `MarketTokens`, `qualifies`, `sanity_check`, `Registry` planning |
+| `market` | `MarketInfo`, `MarketTokens`, `OutcomeOrder` (which outcome Gamma lists first), `qualifies`, `sanity_check`, `Registry` planning |
 | `archive` | Archive layout, record types (`Record`, `ControlBody`, ids), line format, reader |
 | `units` | `Price`, `Shares`, `Usd`, `Probability`, `Logit`, `logit`/`inv_logit`; `FeeParams`, `FeeSource`, `fee_per_share` (unrounded), `fee_charged` (5 dp half-even), both over `marcasite_core::fees::taker_fee` |
 | `fees` | `FeeTable`: the dated fee table `config/fee_schedule_history.toml` (repo root), `lookup(category, at)`, `fallback(tags, at)` |

@@ -6,7 +6,7 @@ use marcasite::{
     ws::{BookEvent, LastTradePriceEvent, PriceChangeEvent},
 };
 use pm_core::{
-    market::MarketInfo,
+    market::{MarketInfo, OutcomeOrder},
     test_util::{NO, YES, condition_id, gamma_market, t},
     units::{FeeParams, FeeSource},
 };
@@ -43,6 +43,7 @@ pub fn live_market(n: u8) -> LiveMarket {
         info,
         fees_enabled: Some(true),
         fees: fees(Decimal::new(4, 2), FeeSource::Gamma, t(0)),
+        outcome_order: Some(OutcomeOrder::YesNo),
     }
 }
 

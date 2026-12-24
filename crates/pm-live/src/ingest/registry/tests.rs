@@ -126,6 +126,34 @@ async fn fees_from_gamma_need_no_clob_call() {
 }
 
 #[tokio::test]
+async fn the_outcome_order_is_carried_from_gamma() {
+    let gamma = FakeGamma::default();
+    let clob = FakeClob::default();
+    let mut state = RegistryState::new(&config(), table());
+    let listed = |rate: Value| {
+        let mut reversed = with_fees(2, rate);
+        reversed.outcomes = Some(vec!["No".into(), "Yes".into()]);
+        vec![with_fees(1, json!(0.04)), reversed]
+    };
+    gamma.set(listed(json!(0.04)));
+    let now = at("2026-11-18T12:00:00Z");
+    let (add, _, _) = unpack(state.poll(&gamma, &clob, now).await.unwrap());
+    let orders: Vec<_> = add.iter().map(|m| m.outcome_order).collect();
+    assert_eq!(
+        orders,
+        [Some(OutcomeOrder::YesNo), Some(OutcomeOrder::NoYes)]
+    );
+    // Its tokens are listed in the same order: the first is No's.
+    let first = with_fees(2, json!(0.04)).clob_token_ids.unwrap().remove(0);
+    assert_eq!(add[1].info.tokens.no, first);
+    // A later change of the market keeps it.
+    gamma.set(listed(json!(0.05)));
+    let later = now + TimeDelta::minutes(1);
+    let (_, _, changed) = unpack(state.poll(&gamma, &clob, later).await.unwrap());
+    assert_eq!(changed[0].market.outcome_order, Some(OutcomeOrder::NoYes));
+}
+
+#[tokio::test]
 async fn without_a_gamma_schedule_fees_come_from_the_clob_then_the_table() {
     let gamma = FakeGamma::default();
     gamma.set(vec![gamma_market(1, json!({}))]);

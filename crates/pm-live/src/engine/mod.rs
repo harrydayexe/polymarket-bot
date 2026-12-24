@@ -5,12 +5,14 @@
 //! slots, per-token books with trust (§3.4), per-condition rolling volume (§3.6), the
 //! `price_change`/`last_trade_price` ordering tracker, timers, and counters written as metrics.
 //! C3 state: open groups of prints and what was captured around them ([groups]).
+//! C8 state: the forward marks of candidates and the resolutions they wait for ([marks]).
 //!
 //! Determinism: anything that produces actions iterates ordered maps or sorted vectors, so a
 //! replay of the same envelopes yields the same actions.
 
 pub mod books;
 pub mod groups;
+pub mod marks;
 pub mod ordering;
 pub mod volume;
 
@@ -19,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{SubsecRound, TimeDelta};
 use marcasite::{
     types::{ConditionId, TokenId},
-    ws::{BookEvent, LastTradePriceEvent, MarketResolvedEvent, PriceChangeEvent},
+    ws::{BookEvent, LastTradePriceEvent, PriceChangeEvent},
 };
 use pm_core::{
     archive::record::ConnSlotId,
@@ -31,6 +33,7 @@ use pm_core::{
     units::{Usd, UtcMicros},
 };
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
 use crate::{
     action::{Action, Metric, Record, RegistryHint},
@@ -41,6 +44,7 @@ use crate::{
 };
 use books::{Distrust, RingLimits, TokenBook};
 use groups::Groups;
+use marks::Marks;
 use ordering::{Observation, OrderingTracker};
 use volume::ConditionVolume;
 
@@ -82,6 +86,8 @@ enum Timer {
     CloseGroups,
     /// Group `seq` has waited long enough for a book update after its last trade.
     PostBook { seq: u64 },
+    /// A mark is due.
+    Mark { mark_id: Uuid },
 }
 
 /// Counters, written as metrics every `metrics_interval` and reset.
@@ -126,9 +132,12 @@ pub struct Engine {
     seq: u64,
     /// The latest `available_at` seen; time never goes back.
     now: Option<UtcMicros>,
+    /// Nothing arrived for a long time before the current event
+    /// ([Engine::was_silent](marks)).
+    silent: bool,
+    /// The registry has reported the universe.
+    registry_seen: bool,
     markets: BTreeMap<ConditionId, LiveMarket>,
-    /// Tracked markets whose resolution has been recorded.
-    resolved: BTreeSet<ConditionId>,
     token_market: HashMap<TokenId, ConditionId>,
     assignment: TokenAssignment,
     slots: BTreeMap<ConnSlotId, SlotState>,
@@ -138,6 +147,7 @@ pub struct Engine {
     ordering: OrderingTracker,
     detectors: Vec<Detector>,
     groups: Groups,
+    marks: Marks,
     ids: IdSource,
     timers: BTreeMap<(UtcMicros, u64), Timer>,
     next_timer: u64,
@@ -192,14 +202,16 @@ impl Engine {
         Ok(Self {
             assignment: TokenAssignment::new(config.tokens_per_connection),
             groups: Groups::new(config.grouper_config())?,
+            marks: Marks::default(),
             detectors,
             ids: IdSource::new(run_id),
             config,
             limits,
             seq: 0,
             now: None,
+            silent: false,
+            registry_seen: false,
             markets: BTreeMap::new(),
-            resolved: BTreeSet::new(),
             token_market: HashMap::new(),
             slots: BTreeMap::new(),
             token_slot: HashMap::new(),
@@ -271,6 +283,7 @@ impl Engine {
         let now = self
             .now
             .map_or(envelope.available_at, |n| n.max(envelope.available_at));
+        self.silent = self.was_silent(now);
         self.now = Some(now);
         let mut actions = self.fire_timers(now)?;
         self.counters.add("events", envelope.event.name(), 1);
@@ -297,13 +310,7 @@ impl Engine {
                 self.measure_parked(&tick.asset_id, now, &mut actions)?;
             }
             Event::WsMarketResolved { resolved, .. } => {
-                if !self.markets.contains_key(&resolved.market) {
-                    // Broadcast for every market, and once per connection.
-                    self.counters
-                        .add("ws_untracked_market", "market_resolved", 1);
-                } else {
-                    self.on_resolved(&resolved, now, &mut actions);
-                }
+                self.on_resolved(&resolved, now, &mut actions)?
             }
             Event::WsNewMarket { .. } => {
                 actions.push(Action::RegistryHint(RegistryHint::NewMarket))
@@ -337,36 +344,11 @@ impl Engine {
                 from,
                 until,
             } => self.on_backfill(&condition, &prints, complete, (from, until), now)?,
+            Event::Resolutions { rows } => self.on_resolutions(rows, now, &mut actions)?,
             Event::Tick => {}
         }
         self.housekeeping(now, &mut actions);
         Ok(actions)
-    }
-
-    /// A tracked market resolved. Every connection carries the event, so only the first
-    /// copy is kept.
-    fn on_resolved(
-        &mut self,
-        resolved: &MarketResolvedEvent,
-        now: UtcMicros,
-        actions: &mut Vec<Action>,
-    ) {
-        if !self.resolved.insert(resolved.market.clone()) {
-            self.counters.add("ws_duplicate", "market_resolved", 1);
-            return;
-        }
-        // An exchange time from the future must not hold the market in its grace period.
-        let at = resolved.timestamp_millis().map_or(now, |at| at.min(now));
-        actions.push(Action::RegistryHint(RegistryHint::Resolved {
-            condition_id: resolved.market.clone(),
-            at,
-        }));
-        actions.push(Action::Persist(Record::Resolution {
-            condition_id: resolved.market.clone(),
-            winning_token: resolved.winning_asset_id.clone(),
-            resolved_at: at,
-            source: "websocket".into(),
-        }));
     }
 
     fn on_backfill(
@@ -661,6 +643,7 @@ impl Engine {
         now: UtcMicros,
         actions: &mut Vec<Action>,
     ) -> Result<(), InvariantViolation> {
+        self.registry_seen = true;
         // Removals first: a market whose tokens changed is removed and added again.
         let remove: Vec<RemovedMarket> = remove
             .into_iter()
@@ -710,7 +693,6 @@ impl Engine {
             }
             self.markets.remove(&removed.condition_id);
             self.volumes.remove(&removed.condition_id);
-            self.resolved.remove(&removed.condition_id);
         }
 
         let add = self.acceptable(add);
@@ -832,6 +814,7 @@ impl Engine {
                 Timer::Resnapshot { slot } => self.resnapshot(slot, now, &mut actions),
                 Timer::CloseGroups => self.close_groups(now, &mut actions)?,
                 Timer::PostBook { seq } => self.post_book_due(seq, now, &mut actions)?,
+                Timer::Mark { mark_id } => self.take_mark(mark_id, now, &mut actions),
             }
         }
         Ok(actions)
@@ -909,11 +892,12 @@ impl Engine {
             .collect()
     }
 
-    /// Periodic work: ordering expiry, untrusted-token alarms, volume eviction, metrics.
+    /// Periodic work: ordering expiry, resolution polls, untrusted-token alarms, volume eviction, metrics.
     fn housekeeping(&mut self, now: UtcMicros, actions: &mut Vec<Action>) {
         for seen in self.ordering.expire(now) {
             actions.push(observation_metric(seen));
         }
+        self.poll_resolutions(now, actions);
         if self.next_scan_at.is_none_or(|at| now >= at) {
             self.next_scan_at = Some(now + TimeDelta::seconds(1));
             let alarm_after = delta(self.config.untrusted_alarm_after);
@@ -1001,5 +985,7 @@ fn observation_metric(seen: Observation) -> Action {
 
 #[cfg(test)]
 mod group_tests;
+#[cfg(test)]
+mod mark_tests;
 #[cfg(test)]
 mod tests;

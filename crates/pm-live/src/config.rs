@@ -24,6 +24,9 @@ pub struct Config {
     pub engine: EngineConfig,
 }
 
+/// Shorter would leave nothing to replay.
+const MIN_LOG_RETENTION: Duration = Duration::from_hours(1);
+
 /// Where the run keeps its files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -34,6 +37,9 @@ pub struct RunConfig {
     pub fee_table: PathBuf,
     /// The detectors to run ([crate::variants::Variants]).
     pub variants: PathBuf,
+    /// How long closed hours of the engine log are kept. `records/` is never deleted from.
+    #[serde(with = "humantime_serde")]
+    pub engine_log_retention: Duration,
 }
 
 impl Default for RunConfig {
@@ -42,6 +48,7 @@ impl Default for RunConfig {
             data_dir: PathBuf::from("./pmlive-data"),
             fee_table: PathBuf::from("config/fee_schedule_history.toml"),
             variants: PathBuf::from("config/variants.toml"),
+            engine_log_retention: Duration::from_hours(14 * 24),
         }
     }
 }
@@ -149,6 +156,9 @@ pub struct EngineConfig {
     /// How long a closed group waits for a book update stamped at or after its last trade.
     #[serde(with = "humantime_serde")]
     pub post_book_wait: Duration,
+    /// How often the Data API is asked about markets with a pending resolution mark.
+    #[serde(with = "humantime_serde")]
+    pub resolution_poll_interval: Duration,
     /// How often counters are written as metrics.
     #[serde(with = "humantime_serde")]
     pub metrics_interval: Duration,
@@ -181,6 +191,7 @@ impl Default for EngineConfig {
             group_window: Duration::from_millis(250),
             depth_cents: Decimal::from(5),
             post_book_wait: Duration::from_secs(2),
+            resolution_poll_interval: Duration::from_hours(1),
             metrics_interval: Duration::from_secs(60),
             tokens_per_connection: ingest.tokens_per_connection,
             resnapshot_after_decode_error: ingest.resnapshot_after_decode_error,
@@ -269,10 +280,14 @@ impl Config {
             engine.volume_window,
             engine.group_window,
             engine.post_book_wait,
+            engine.resolution_poll_interval,
             engine.metrics_interval,
         ];
         if positive.iter().any(Duration::is_zero) {
             return invalid("durations must be positive");
+        }
+        if self.run.engine_log_retention < MIN_LOG_RETENTION {
+            return invalid("run.engine_log_retention is at least 1h");
         }
         if ingest.reconnect_initial_backoff > ingest.reconnect_max_backoff {
             return invalid("ingest.reconnect_initial_backoff exceeds reconnect_max_backoff");

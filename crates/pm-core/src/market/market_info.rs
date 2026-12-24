@@ -79,6 +79,40 @@ pub struct MarketInfo {
     pub fee_params: Option<FeeParams>,
 }
 
+/// The order Gamma lists a market's outcomes in. [MarketTokens] names the tokens by outcome;
+/// data given per outcome index (such as a resolution's payouts) needs this to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeOrder {
+    YesNo,
+    NoYes,
+}
+
+impl OutcomeOrder {
+    /// The order of `outcomes`, or `None` if they are not exactly Yes and No.
+    pub fn from_outcomes(outcomes: &[String]) -> Option<Self> {
+        match outcomes {
+            [a, b] if a == "Yes" && b == "No" => Some(OutcomeOrder::YesNo),
+            [a, b] if a == "No" && b == "Yes" => Some(OutcomeOrder::NoYes),
+            _ => None,
+        }
+    }
+
+    /// The order of a Gamma market's outcomes; `Some` for every market [MarketInfo::from_gamma]
+    /// accepts.
+    pub fn from_gamma(market: &Market) -> Option<Self> {
+        Self::from_outcomes(market.outcomes.as_deref()?)
+    }
+
+    /// `[outcome 0's, outcome 1's]` as `(yes's, no's)`.
+    pub fn yes_no<T>(self, [first, second]: [T; 2]) -> (T, T) {
+        match self {
+            OutcomeOrder::YesNo => (first, second),
+            OutcomeOrder::NoYes => (second, first),
+        }
+    }
+}
+
 /// Why a Gamma market could not be turned into a [MarketInfo].
 #[derive(Debug, Error, PartialEq)]
 pub enum MarketParseError {
@@ -106,11 +140,11 @@ impl MarketInfo {
             return Err(MarketParseError::SameToken(t0));
         }
 
-        let tokens = match outcomes.as_slice() {
-            [a, b] if a == "Yes" && b == "No" => MarketTokens { yes: t0, no: t1 },
-            [a, b] if a == "No" && b == "Yes" => MarketTokens { yes: t1, no: t0 },
-            _ => return Err(MarketParseError::Outcomes(outcomes)),
+        let Some(order) = OutcomeOrder::from_outcomes(&outcomes) else {
+            return Err(MarketParseError::Outcomes(outcomes));
         };
+        let (yes, no) = order.yes_no([t0, t1]);
+        let tokens = MarketTokens { yes, no };
 
         Ok(Self {
             condition_id: market.condition_id.ok_or(Missing("condition_id"))?,
@@ -176,6 +210,19 @@ mod tests {
         let info = parse(json!({ "outcomes": "[\"No\", \"Yes\"]" })).unwrap();
         assert_eq!(info.tokens.yes, TokenId::from(format!("1{NO}")));
         assert_eq!(info.tokens.no, TokenId::from(format!("1{YES}")));
+    }
+
+    #[test]
+    fn the_outcome_order_reads_values_by_index() {
+        let order = |outcomes: Value| {
+            OutcomeOrder::from_gamma(&gamma_market(1, json!({ "outcomes": outcomes })))
+        };
+        let listed = order(json!("[\"Yes\", \"No\"]")).unwrap();
+        assert_eq!(listed.yes_no([1, 0]), (1, 0));
+        let reversed = order(json!("[\"No\", \"Yes\"]")).unwrap();
+        assert_eq!(reversed.yes_no([1, 0]), (0, 1));
+        assert_eq!(order(json!("[\"Up\", \"Down\"]")), None);
+        assert_eq!(order(Value::Null), None);
     }
 
     #[test]

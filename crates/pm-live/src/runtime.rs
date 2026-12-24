@@ -4,9 +4,9 @@
 //! slots (one ReconnectingMarketChannel each) ─┐
 //! registry task (Gamma, CLOB fees)  ──────────┼─> events ─> engine loop ─> engine log
 //! backfill task (Data API, data_bulk) ────────┤               │ step()
-//! ticker (100 ms) ────────────────────────────┘               v
-//!                                                         executor: slots, hints, backfill
-//!                                                         requests, record sink
+//! resolutions task (Data API, data_bulk) ─────┤               v
+//! ticker (100 ms) ────────────────────────────┘           executor: slots, hints, backfill and
+//!                                                         resolution requests, record sink
 //! ```
 //!
 //! A task that fails cancels the run; the process exits non-zero and its supervisor restarts it.
@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures_util::FutureExt;
-use marcasite::{data::DataClient, ws::ReconnectingMarketChannelHandle};
+use marcasite::{data::DataClient, types::ConditionId, ws::ReconnectingMarketChannelHandle};
 use pm_core::{archive::record::ConnSlotId, clock::SharedClock, fees::FeeTable, units::UtcMicros};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -42,6 +42,7 @@ use crate::{
     ingest::{
         backfill::{BackfillRequest, backfill_task},
         registry::{ClobFees, MarketSource, RegistryState, registry_task},
+        resolutions::resolutions_task,
         ws::{open_channel, run_slot},
     },
     sink::RecordSink,
@@ -136,6 +137,7 @@ struct Executor {
     failed: Arc<AtomicBool>,
     hints: mpsc::UnboundedSender<RegistryHint>,
     backfill: mpsc::UnboundedSender<BackfillRequest>,
+    polls: mpsc::UnboundedSender<Vec<ConditionId>>,
     sink: Box<dyn RecordSink>,
 }
 
@@ -193,6 +195,9 @@ impl Executor {
                         from,
                         until,
                     });
+                }
+                Action::PollResolutions { conditions } => {
+                    let _ = self.polls.send(conditions);
                 }
                 Action::RegistryHint(hint) => {
                     let _ = self.hints.send(hint);
@@ -267,6 +272,7 @@ pub async fn run(
     let (events_tx, mut events) = mpsc::channel(EVENT_QUEUE);
     let (hints_tx, hints) = mpsc::unbounded_channel();
     let (backfill_tx, backfill_rx) = mpsc::unbounded_channel();
+    let (polls_tx, polls) = mpsc::unbounded_channel();
     let tracker = TaskTracker::new();
     let failed = Arc::new(AtomicBool::new(false));
 
@@ -281,6 +287,18 @@ pub async fn run(
             clock.clone(),
             events_tx.clone(),
             hints,
+            token.child_token(),
+        ),
+    ));
+    tracker.spawn(supervise(
+        "resolutions",
+        token.clone(),
+        failed.clone(),
+        resolutions_task(
+            sources.data_bulk.clone(),
+            clock.clone(),
+            events_tx.clone(),
+            polls,
             token.child_token(),
         ),
     ));
@@ -305,7 +323,10 @@ pub async fn run(
         ticker(clock.clone(), events_tx.clone(), token.child_token()),
     ));
 
-    let mut log = EngineLogWriter::new(config.run.data_dir.join("engine_log"), &run_id);
+    let retention = chrono::TimeDelta::from_std(config.run.engine_log_retention)
+        .context("run.engine_log_retention is out of range")?;
+    let mut log = EngineLogWriter::new(config.run.data_dir.join("engine_log"), &run_id)
+        .with_retention(retention);
     let mut executor = Executor {
         config: config.clone(),
         clock: clock.clone(),
@@ -316,6 +337,7 @@ pub async fn run(
         failed: failed.clone(),
         hints: hints_tx,
         backfill: backfill_tx,
+        polls: polls_tx,
         sink,
     };
     let flush_every = chrono::TimeDelta::from_std(FLUSH_INTERVAL).unwrap_or(chrono::TimeDelta::MAX);

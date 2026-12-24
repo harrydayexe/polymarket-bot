@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, Utc};
 use marcasite::{
+    data::ResolutionStatus,
     types::{ConditionId, TokenId},
     ws::{
         BookEvent, LastTradePriceEvent, MarketEvent, MarketResolvedEvent, NewMarketEvent,
@@ -15,9 +16,9 @@ use marcasite::{
 };
 use pm_core::{
     archive::record::ConnSlotId,
-    market::{MarketInfo, MarketTokens},
+    market::{MarketInfo, MarketTokens, OutcomeOrder},
     normalize::{TakerSide, TxHash},
-    units::{FeeParams, Price, Shares, UtcMicros, micros},
+    units::{FeeParams, Price, Shares, UtcMicros, micros, micros_option},
 };
 use serde::{Deserialize, Serialize};
 
@@ -148,6 +149,9 @@ pub enum Event {
         #[serde(with = "micros")]
         until: UtcMicros,
     },
+    /// What the Data API says of markets asked for with
+    /// [PollResolutions](crate::action::Action::PollResolutions): one page of the answer.
+    Resolutions { rows: Vec<ResolutionRow> },
     /// Fires engine timers in quiet periods (every 100 ms).
     Tick,
 }
@@ -199,6 +203,7 @@ impl Event {
             Event::ConnDecodeError { .. } => "conn_decode_error",
             Event::RegistryUpdate { .. } => "registry_update",
             Event::VolumeBackfill { .. } => "volume_backfill",
+            Event::Resolutions { .. } => "resolutions",
             Event::Tick => "tick",
         }
     }
@@ -211,19 +216,24 @@ pub struct LiveMarket {
     pub info: MarketInfo,
     pub fees_enabled: Option<bool>,
     pub fees: FeeParams,
+    /// Which outcome Gamma lists first: a resolution's payouts come in that order. `None` only
+    /// in logs from before it was kept.
+    #[serde(default)]
+    pub outcome_order: Option<OutcomeOrder>,
 }
 
 impl LiveMarket {
     /// `info`'s own fee fields move out: they are not serialised, so leaving them would make
     /// a replayed market differ from the live one. Gamma's flag becomes
     /// [Self::fees_enabled]; the parameters in force are `fees`.
-    pub fn new(mut info: MarketInfo, fees: FeeParams) -> Self {
+    pub fn new(mut info: MarketInfo, fees: FeeParams, outcome_order: Option<OutcomeOrder>) -> Self {
         let fees_enabled = info.fees_enabled.take();
         info.fee_params = None;
         Self {
             info,
             fees_enabled,
             fees,
+            outcome_order,
         }
     }
 }
@@ -255,4 +265,16 @@ pub struct BackfillPrint {
     /// Exchange time, to the second (the Data API's resolution).
     #[serde(with = "micros")]
     pub timestamp: DateTime<Utc>,
+}
+
+/// The resolution state of one market, from Data API `/v2/resolutions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolutionRow {
+    pub condition_id: ConditionId,
+    pub status: ResolutionStatus,
+    /// Micro-USDC per share by outcome index, once resolved. The first outcome is **not always**
+    /// Yes: see [LiveMarket::outcome_order].
+    pub payouts: Vec<i64>,
+    #[serde(with = "micros_option")]
+    pub resolved_at: Option<UtcMicros>,
 }

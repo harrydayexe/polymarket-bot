@@ -15,7 +15,7 @@ pub mod token_changes;
 pub mod tracked_market;
 
 pub use assignment::TokenAssignment;
-pub use market_info::{MarketInfo, MarketParseError};
+pub use market_info::{MarketInfo, MarketParseError, OutcomeOrder};
 pub use registry::{Registry, RegistryConfig};
 pub use sanity_check::sanity_check;
 pub use selection::{SelectionRules, parse_markets, qualifies};

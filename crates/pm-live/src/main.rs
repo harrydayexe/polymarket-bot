@@ -111,11 +111,13 @@ async fn main() -> Result<()> {
                 clock.now().format("%Y%m%d-%H%M"),
                 SystemRandom.random_id(4)
             );
+            // Before the records file: while Gamma is unreachable, the supervisor restarts this
+            // every few seconds, and each attempt would leave an empty one.
+            let markets =
+                GammaSource::connect(clients.meta.gamma().clone(), &config.ingest).await?;
             let sink = JsonlSink::create(&config.run.data_dir, &run_id)
                 .context("creating the records file")?;
             tracing::info!(run_id, records = %sink.path().display(), "starting in shadow mode");
-            let markets =
-                GammaSource::connect(clients.meta.gamma().clone(), &config.ingest).await?;
             let sources = Sources {
                 markets: Arc::new(markets),
                 clob: Arc::new(clients.meta.clob().clone()),

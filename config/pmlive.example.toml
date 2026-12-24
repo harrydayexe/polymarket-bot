@@ -4,6 +4,7 @@
 data_dir = "./pmlive-data"                      # engine_log/ and records/ go here
 fee_table = "config/fee_schedule_history.toml"   # dated fee fallback (§3.7)
 variants = "config/variants.toml"              # the detectors to run
+engine_log_retention = "14d"                    # closed hours older than this are deleted
 
 [endpoints]
 gamma = "https://gamma-api.polymarket.com"
@@ -51,4 +52,5 @@ volume_slack = "10m"
 group_window = "250ms"        # shared by all detectors: each group is measured once
 depth_cents = 5
 post_book_wait = "2s"         # wait for a book update after a group's last trade
+resolution_poll_interval = "1h" # markets with a pending resolution mark
 metrics_interval = "60s"

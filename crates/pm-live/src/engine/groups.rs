@@ -9,8 +9,8 @@
 //! 3. A closed group whose bought token has a version stamped at or after its last trade is
 //!    measured. Otherwise it is parked until such a version is applied, or until `PostBook`
 //!    fires and it is measured on the current book (`no_post_update`).
-//! 4. A measured group is stored with one evaluation per detector, and with its two books if
-//!    any detector makes it a candidate.
+//! 4. A measured group is stored with one evaluation per detector. If any detector makes it a
+//!    candidate, its two books are stored too and its marks scheduled ([super::marks]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -411,6 +411,16 @@ impl Engine {
         }
         for snapshot in [before, after].into_iter().flatten() {
             actions.push(Action::Persist(Record::BookSnapshot(Box::new(snapshot))));
+        }
+        if candidate {
+            self.schedule_marks(
+                (group.seq, group_id),
+                &group.condition_id,
+                &group.bought_token,
+                group.closed_at,
+                now,
+                actions,
+            )?;
         }
         Ok(())
     }

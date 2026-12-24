@@ -11,6 +11,7 @@ use pm_core::{
         fake_ws::{FakeConn, FakeServer, TIMEOUT},
         gamma_market,
     },
+    units::Price,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -19,6 +20,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 use super::*;
 use crate::{
+    action::{Horizon, Mark, ResolvedBy},
     detect::{MeasurementFlag, Tier1Outcome},
     engine::books::Distrust,
     engine_log::LogReader,
@@ -54,6 +56,19 @@ async fn data_api() -> MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(
             json!({"data": [], "pagination": {"limit": 1000, "offset": 0, "has_more": false}}),
         ))
+        .mount(&server)
+        .await;
+    // Market 1 resolved to No, says the first poll.
+    Mock::given(path("/v2/resolutions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{
+            "condition_id": pm_core::test_util::condition_id(1),
+            "status": "resolved",
+            "extended_review": false, "was_disputed": false, "new_version_q": false,
+            "transaction_hash": "", "log_index": "",
+            "last_update_timestamp": "2026-12-01T00:00:00Z",
+            "payouts": [0, 1_000_000],
+            "resolved_at": "2026-12-01T00:00:00Z",
+        }]})))
         .mount(&server)
         .await;
     server
@@ -363,6 +378,38 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
     let (stale, before, after) = groups[1];
     assert!(stale.has_flag(MeasurementFlag::StalePrint));
     assert!(before.is_none() && after.is_none());
+
+    // One set of marks, for the candidate; the poll of its market has settled the last.
+    let marks: Vec<&Mark> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::MarkScheduled(mark) => Some(mark),
+            _ => None,
+        })
+        .collect();
+    let horizons: Vec<Horizon> = marks.iter().map(|m| m.horizon).collect();
+    assert_eq!(horizons, Horizon::ALL);
+    let taken: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            Record::MarkTaken {
+                mark_id, result, ..
+            } => Some((*mark_id, result.payout, result.source)),
+            _ => None,
+        })
+        .collect();
+    let paid = (
+        marks[4].mark_id,
+        Some(Price::ZERO),
+        Some(ResolvedBy::DataApi),
+    );
+    assert_eq!(taken, [paid]);
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(r, Record::Resolution { winning_token: Some(w), .. } if *w == no(1)))
+    );
+    assert_eq!(replay.pending_marks().count(), 4);
 
     // And the market and its fees, a complete (empty) backfill, and metrics.
     assert!(records.iter().any(|r| matches!(r, crate::action::Record::MarketFees { fees, .. } if fees.source == pm_core::units::FeeSource::Gamma)));

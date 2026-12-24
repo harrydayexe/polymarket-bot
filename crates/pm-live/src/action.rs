@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use chrono::TimeDelta;
 use marcasite::types::{ConditionId, TokenId};
 use pm_core::{
     archive::record::ConnSlotId,
     book::{Level, OrderBook},
-    units::{FeeParams, UtcMicros, micros, micros_option},
+    units::{FeeParams, Price, UtcMicros, micros, micros_option},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -51,6 +52,8 @@ pub enum Action {
         #[serde(with = "micros")]
         until: UtcMicros,
     },
+    /// Ask the Data API whether `conditions` have resolved.
+    PollResolutions { conditions: Vec<ConditionId> },
     /// Tell the registry task something it should act on.
     RegistryHint(RegistryHint),
     /// Store a row.
@@ -90,13 +93,17 @@ pub enum Record {
         /// The exponent is not one live markets have been seen to send (§3.7).
         fee_exponent_unverified: bool,
     },
-    /// `resolutions`.
+    /// `resolutions`: what a market's shares paid out, from the first source to say.
     Resolution {
         condition_id: ConditionId,
-        winning_token: TokenId,
+        /// The token that paid 1; none in a split.
+        winning_token: Option<TokenId>,
+        /// Per share.
+        payout_yes: Price,
+        payout_no: Price,
         #[serde(with = "micros")]
         resolved_at: UtcMicros,
-        source: String,
+        source: ResolvedBy,
     },
     /// `print_groups`: every closed group of prints, measured.
     PrintGroup {
@@ -115,6 +122,16 @@ pub enum Record {
     },
     /// `book_snapshots`.
     BookSnapshot(Box<BookSnapshot>),
+    /// `marks`: a new mark, pending.
+    MarkScheduled(Mark),
+    /// `marks`: what became of a pending mark.
+    MarkTaken {
+        mark_id: Uuid,
+        #[serde(with = "micros")]
+        taken_at: UtcMicros,
+        #[serde(flatten)]
+        result: MarkResult,
+    },
     /// `metrics`.
     Metric(Metric),
 }
@@ -194,6 +211,162 @@ impl BookSnapshot {
             recv_ts: version.recv_ts,
             bids: book.bids().take(SNAPSHOT_LEVELS).collect(),
             asks: book.asks().take(SNAPSHOT_LEVELS).collect(),
+        }
+    }
+}
+
+/// What a mark is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubjectKind {
+    /// A group of prints ([Record::PrintGroup]).
+    Group,
+}
+
+impl SubjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SubjectKind::Group => "group",
+        }
+    }
+}
+
+/// When a mark is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Horizon {
+    #[serde(rename = "15m")]
+    M15,
+    #[serde(rename = "1h")]
+    H1,
+    #[serde(rename = "6h")]
+    H6,
+    #[serde(rename = "24h")]
+    H24,
+    /// When the market resolves.
+    #[serde(rename = "resolution")]
+    Resolution,
+}
+
+impl Horizon {
+    pub const ALL: [Horizon; 5] = [
+        Horizon::M15,
+        Horizon::H1,
+        Horizon::H6,
+        Horizon::H24,
+        Horizon::Resolution,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Horizon::M15 => "15m",
+            Horizon::H1 => "1h",
+            Horizon::H6 => "6h",
+            Horizon::H24 => "24h",
+            Horizon::Resolution => "resolution",
+        }
+    }
+
+    /// How long after its anchor the mark is due; `None` for the resolution, whose time is not
+    /// known.
+    pub fn after(self) -> Option<TimeDelta> {
+        match self {
+            Horizon::M15 => Some(TimeDelta::minutes(15)),
+            Horizon::H1 => Some(TimeDelta::hours(1)),
+            Horizon::H6 => Some(TimeDelta::hours(6)),
+            Horizon::H24 => Some(TimeDelta::hours(24)),
+            Horizon::Resolution => None,
+        }
+    }
+}
+
+/// One look at the price of `token_id` some time after its subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub mark_id: Uuid,
+    pub subject_kind: SubjectKind,
+    pub subject_id: Uuid,
+    pub condition_id: ConditionId,
+    pub token_id: TokenId,
+    pub horizon: Horizon,
+    /// What the horizon counts from: for a group, when it closed.
+    #[serde(with = "micros")]
+    pub anchor_at: UtcMicros,
+    /// `None` for [Horizon::Resolution].
+    #[serde(with = "micros_option")]
+    pub due_at: Option<UtcMicros>,
+}
+
+/// What became of a mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkStatus {
+    /// Not due yet.
+    Pending,
+    /// The midpoint was recorded, with the best bid and ask; for the resolution, the payout.
+    Ok,
+    /// One side of the book was empty (or both).
+    OneSided,
+    /// The book was not trusted at the due time, or the process was down.
+    Untrusted,
+    /// The market was no longer tracked.
+    Unsubscribed,
+}
+
+impl MarkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MarkStatus::Pending => "pending",
+            MarkStatus::Ok => "ok",
+            MarkStatus::OneSided => "one_sided",
+            MarkStatus::Untrusted => "untrusted",
+            MarkStatus::Unsubscribed => "unsubscribed",
+        }
+    }
+}
+
+/// What a mark found. Never filled in from later data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkResult {
+    /// Not `Pending`.
+    pub status: MarkStatus,
+    pub mid: Option<Price>,
+    pub best_bid: Option<Price>,
+    pub best_ask: Option<Price>,
+    /// Per share; for [Horizon::Resolution] only.
+    pub payout: Option<Price>,
+    /// Who reported the resolution; for [Horizon::Resolution] only.
+    pub source: Option<ResolvedBy>,
+}
+
+impl MarkResult {
+    /// A result with a status and no prices.
+    pub fn missed(status: MarkStatus) -> Self {
+        Self {
+            status,
+            mid: None,
+            best_bid: None,
+            best_ask: None,
+            payout: None,
+            source: None,
+        }
+    }
+}
+
+/// Who reported a resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedBy {
+    /// `market_resolved` on the market channel.
+    Websocket,
+    /// The poll of `/v2/resolutions`.
+    DataApi,
+}
+
+impl ResolvedBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolvedBy::Websocket => "websocket",
+            ResolvedBy::DataApi => "data_api",
         }
     }
 }

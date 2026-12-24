@@ -28,7 +28,9 @@ use pm_core::{
     fees::FeeTable,
     invariant,
     invariant::InvariantViolation,
-    market::{MarketInfo, Registry, TokenChanges, parse_markets, registry::MarketChange},
+    market::{
+        MarketInfo, OutcomeOrder, Registry, TokenChanges, parse_markets, registry::MarketChange,
+    },
     units::{FeeParams, FeeSource, UtcMicros},
 };
 use rust_decimal::Decimal;
@@ -153,6 +155,24 @@ impl ClobFees for ClobClient {
     }
 }
 
+/// What one poll read from Gamma.
+struct Fetched {
+    /// The open markets.
+    listing: Vec<MarketInfo>,
+    /// The tracked markets the listing no longer has.
+    followup: Vec<MarketInfo>,
+    /// Which outcome each of them lists first, which [MarketInfo] does not keep.
+    orders: HashMap<ConditionId, OutcomeOrder>,
+}
+
+fn note_orders(markets: &[Market], orders: &mut HashMap<ConditionId, OutcomeOrder>) {
+    orders.extend(
+        markets
+            .iter()
+            .filter_map(|m| Some((m.condition_id.clone()?, OutcomeOrder::from_gamma(m)?))),
+    );
+}
+
 /// The registry's state between polls.
 pub struct RegistryState {
     registry: Registry,
@@ -256,7 +276,11 @@ impl RegistryState {
         let mut add = Vec::new();
         let mut changed = Vec::new();
         match self.fetch(source, now).await {
-            Ok((listing, followup)) => {
+            Ok(Fetched {
+                listing,
+                followup,
+                orders,
+            }) => {
                 let seen: Vec<MarketInfo> = listing.iter().chain(&followup).cloned().collect();
                 match self.registry.check_listing(&listing) {
                     Err(rejected) => {
@@ -282,7 +306,7 @@ impl RegistryState {
                             let info = tracked.info.clone();
                             let fees = self.resolve_fees(&info, clob, now).await;
                             self.fees.insert(id.clone(), fees);
-                            add.push(LiveMarket::new(info, fees));
+                            add.push(LiveMarket::new(info, fees, orders.get(id).copied()));
                         }
                         let just_added: HashSet<ConditionId> =
                             add.iter().map(|m| m.info.condition_id.clone()).collect();
@@ -306,7 +330,8 @@ impl RegistryState {
                             };
                             // The parameters last reported (just updated if they changed).
                             let in_force = self.fees.get(&id).copied().unwrap_or(fees);
-                            let mut market = LiveMarket::new(tracked.info.clone(), in_force);
+                            let order = orders.get(&id).copied();
+                            let mut market = LiveMarket::new(tracked.info.clone(), in_force, order);
                             market.fees_enabled = info.fees_enabled;
                             changed.push(MarketChanged {
                                 market,
@@ -353,14 +378,12 @@ impl RegistryState {
         }))
     }
 
-    async fn fetch(
-        &self,
-        source: &dyn MarketSource,
-        now: UtcMicros,
-    ) -> Result<(Vec<MarketInfo>, Vec<MarketInfo>)> {
+    async fn fetch(&self, source: &dyn MarketSource, now: UtcMicros) -> Result<Fetched> {
         let open = time::timeout(self.interval, source.open_markets())
             .await
             .context("listing timed out")??;
+        let mut orders = HashMap::new();
+        note_orders(&open, &mut orders);
         let (listing, skipped) = parse_markets(open, now);
         if !skipped.is_empty() {
             tracing::debug!(skipped = skipped.len(), "malformed Gamma markets skipped");
@@ -372,9 +395,14 @@ impl RegistryState {
             let markets = time::timeout(self.interval, source.markets(&missing))
                 .await
                 .context("follow-up lookup timed out")??;
+            note_orders(&markets, &mut orders);
             parse_markets(markets, now).0
         };
-        Ok((listing, followup))
+        Ok(Fetched {
+            listing,
+            followup,
+            orders,
+        })
     }
 
     /// A market resolved on the websocket.

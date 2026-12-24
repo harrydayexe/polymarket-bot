@@ -10,7 +10,8 @@
 //!
 //! The hour of an envelope is its `available_at` in UTC. Each line is one JSON object, the
 //! serde form of [Envelope]. A closed hour is compressed on a background thread so the engine
-//! is never blocked on it.
+//! is never blocked on it. Whenever an hour is opened, hours older than the retention are
+//! deleted, also in the background ([EngineLogWriter::with_retention]).
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -21,7 +22,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use chrono::{DateTime, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Timelike, Utc};
 use pm_core::{invariant, invariant::InvariantViolation};
 
 use crate::event::Envelope;
@@ -32,6 +33,8 @@ const ZSTD_LEVEL: i32 = 3;
 const OPEN_EXT: &str = "jsonl";
 /// Extension of a closed (compressed) log file.
 const CLOSED_EXT: &str = "jsonl.zst";
+/// Extension of a file being compressed.
+const TEMP_EXT: &str = "jsonl.zst.tmp";
 
 /// Why the engine log could not be written or read.
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +76,39 @@ fn hour_dir(root: &Path, key: HourKey) -> PathBuf {
         .join(format!("hour={:02}", key.1))
 }
 
+/// When an hour begins.
+fn hour_start(key: HourKey) -> Option<DateTime<Utc>> {
+    Some(key.0.and_hms_opt(key.1, 0, 0)?.and_utc())
+}
+
+/// The hour directories under `root`, in time order. Anything else there is ignored.
+fn hour_dirs(root: &Path) -> Result<BTreeMap<HourKey, PathBuf>, EngineLogError> {
+    let mut found = BTreeMap::new();
+    for date_entry in read_dir(root)? {
+        let Some(date) = date_entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix("date="))
+            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        for hour_entry in read_dir(&date_entry.path())? {
+            let Some(hour) = hour_entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix("hour="))
+                .and_then(|h| h.parse::<u32>().ok())
+                .filter(|h| *h < 24)
+            else {
+                continue;
+            };
+            found.insert((date, hour), hour_entry.path());
+        }
+    }
+    Ok(found)
+}
+
 /// An I/O error whose message names the path it concerns.
 fn io_at(path: &Path, err: std::io::Error) -> EngineLogError {
     EngineLogError::Io(std::io::Error::new(
@@ -109,6 +145,10 @@ pub struct EngineLogWriter {
     handles: Vec<CompressHandle>,
     /// Failures of background compressions already joined.
     failures: Vec<String>,
+    /// How long hours are kept, if not for ever.
+    retention: Option<TimeDelta>,
+    /// The latest deletion of old hours.
+    pruning: Option<JoinHandle<()>>,
 }
 
 impl EngineLogWriter {
@@ -128,7 +168,17 @@ impl EngineLogWriter {
             closed: Vec::new(),
             handles: Vec::new(),
             failures: Vec::new(),
+            retention: None,
+            pruning: None,
         }
+    }
+
+    /// Deletes hours that ended more than `retention` before the hour being written, of every
+    /// run. The disk they fill is shared with whatever else runs on the machine, so this
+    /// includes the files a crash left uncompressed.
+    pub fn with_retention(mut self, retention: TimeDelta) -> Self {
+        self.retention = Some(retention);
+        self
     }
 
     /// Appends one envelope. If its hour differs from the open file's, the open file is
@@ -157,6 +207,7 @@ impl EngineLogWriter {
             self.close_open()?;
             self.reap_finished();
             self.open_file(key)?;
+            self.prune(key);
         }
         invariant!(
             self.open_hour == Some(key),
@@ -187,6 +238,9 @@ impl EngineLogWriter {
         self.close_open()?;
         for handle in std::mem::take(&mut self.handles) {
             self.join(handle);
+        }
+        if self.pruning.take().is_some_and(|p| p.join().is_err()) {
+            tracing::error!("engine log deletion thread panicked");
         }
         invariant!(
             self.handles.is_empty(),
@@ -248,6 +302,33 @@ impl EngineLogWriter {
         Ok(())
     }
 
+    /// Starts deleting the hours past their retention, now that `open` is being written.
+    /// Failing to is no reason to stop the run: it is logged and tried again in an hour.
+    fn prune(&mut self, open: HourKey) {
+        let Some(cutoff) = self
+            .retention
+            .and_then(|keep| hour_start(open)?.checked_sub_signed(keep))
+        else {
+            return;
+        };
+        if self.pruning.as_ref().is_some_and(|p| !p.is_finished()) {
+            tracing::warn!("still deleting old engine log hours");
+            return;
+        }
+        let root = self.root.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("engine-log-prune-{}", self.run_id))
+            .spawn(move || match delete_before(&root, cutoff) {
+                Ok(0) => {}
+                Ok(files) => tracing::info!(files, %cutoff, "deleted old engine log hours"),
+                Err(e) => tracing::warn!(error = %e, "cannot delete old engine log hours"),
+            });
+        match spawned {
+            Ok(handle) => self.pruning = Some(handle),
+            Err(e) => tracing::warn!(error = %e, "cannot delete old engine log hours"),
+        }
+    }
+
     /// Joins the compressions that have already finished, so the vec does not grow.
     fn reap_finished(&mut self) {
         let (done, running): (Vec<_>, Vec<_>) = std::mem::take(&mut self.handles)
@@ -301,6 +382,42 @@ fn compress_file(src: &Path) -> Result<(), EngineLogError> {
     Ok(())
 }
 
+/// Deletes the log files under `root` of hours that ended by `cutoff`, and the directories
+/// that leaves empty. Returns how many files there were. Files that are not the engine log's
+/// are left alone, and one that cannot be deleted does not keep the rest.
+fn delete_before(root: &Path, cutoff: DateTime<Utc>) -> Result<usize, EngineLogError> {
+    let mut deleted = 0;
+    for (key, dir) in hour_dirs(root)? {
+        let ended = hour_start(key).is_some_and(|start| start + TimeDelta::hours(1) <= cutoff);
+        if !ended {
+            continue;
+        }
+        for entry in read_dir(&dir)? {
+            let path = entry.path();
+            let ours = entry.file_name().to_str().is_some_and(|name| {
+                [OPEN_EXT, CLOSED_EXT, TEMP_EXT]
+                    .iter()
+                    .any(|ext| name.ends_with(&format!(".{ext}")))
+            });
+            if !ours || !path.is_file() {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "cannot delete an old engine log file")
+                }
+            }
+        }
+        // These refuse to remove a directory that still holds something.
+        let _ = fs::remove_dir(&dir);
+        if let Some(date) = dir.parent() {
+            let _ = fs::remove_dir(date);
+        }
+    }
+    Ok(deleted)
+}
+
 /// The log files of `run_id` under `root`, in time order (by date then hour), compressed
 /// (`.jsonl.zst`) or not (`.jsonl`, an hour still open or a crashed run). If both exist for one
 /// hour (crash mid-compression), the `.jsonl` is preferred.
@@ -314,40 +431,14 @@ pub fn run_files(root: &Path, run_id: &str) -> Result<Vec<PathBuf>, EngineLogErr
     }
     let plain = format!("{run_id}.{OPEN_EXT}");
     let packed = format!("{run_id}.{CLOSED_EXT}");
-    let mut found: BTreeMap<HourKey, PathBuf> = BTreeMap::new();
-    for date_entry in read_dir(root)? {
-        let Some(date) = date_entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.strip_prefix("date="))
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        else {
-            continue;
-        };
-        for hour_entry in read_dir(&date_entry.path())? {
-            let Some(hour) = hour_entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.strip_prefix("hour="))
-                .and_then(|h| h.parse::<u32>().ok())
-                .filter(|h| *h < 24)
-            else {
-                continue;
-            };
-            let dir = hour_entry.path();
-            let plain_path = dir.join(&plain);
-            let packed_path = dir.join(&packed);
-            let chosen = if plain_path.is_file() {
-                plain_path
-            } else if packed_path.is_file() {
-                packed_path
-            } else {
-                continue;
-            };
-            found.insert((date, hour), chosen);
-        }
-    }
-    let files: Vec<PathBuf> = found.into_values().collect();
+    let files: Vec<PathBuf> = hour_dirs(root)?
+        .into_values()
+        .filter_map(|dir| {
+            [dir.join(&plain), dir.join(&packed)]
+                .into_iter()
+                .find(|path| path.is_file())
+        })
+        .collect();
     invariant!(
         files
             .iter()
@@ -758,5 +849,57 @@ mod tests {
         write_lines(&hour.join("r.jsonl.zst"), b"");
         let files = run_files(dir.path(), "r").unwrap();
         assert_eq!(files, vec![hour.join("r.jsonl")]);
+    }
+
+    #[test]
+    fn hours_past_the_retention_are_deleted_when_an_hour_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("engine_log");
+        let hour = |day: u32, hour: u32| root.join(format!("date=2026-03-{day:02}/hour={hour:02}"));
+        // An earlier run, and what a crash left of it.
+        for path in [
+            hour(1, 23).join("old.jsonl.zst"),
+            hour(2, 11).join("old.jsonl.zst"),
+            hour(2, 11).join("old.jsonl"),
+            hour(2, 11).join("old.jsonl.zst.tmp"),
+            hour(2, 12).join("old.jsonl.zst"),
+            hour(2, 13).join("notes.txt"),
+            hour(5, 11).join("old.jsonl.zst"),
+            dir.path().join("records/old.jsonl"),
+            root.join("notes.txt/keep"),
+        ] {
+            write_lines(&path, b"x");
+        }
+        let mut w = EngineLogWriter::new(&root, "run-a").with_retention(TimeDelta::days(3));
+        // 5 March, 13:xx: hours ended by 2 March 13:00 are past 3 days.
+        w.append(&env(1, at(13, 59, 0))).unwrap();
+        assert!(hour(5, 13).join("run-a.jsonl").exists());
+        let files = w.finish().unwrap();
+        assert!(files[0].exists(), "the open hour is kept");
+        assert!(!root.join("date=2026-03-01").exists());
+        assert!(!hour(2, 11).exists());
+        assert!(!hour(2, 12).exists(), "it ended exactly 3 days before");
+        assert!(hour(2, 13).join("notes.txt").exists(), "not ours");
+        assert!(hour(5, 11).join("old.jsonl.zst").exists());
+        assert!(dir.path().join("records/old.jsonl").exists());
+        assert!(root.join("notes.txt/keep").exists());
+
+        // Every later hour deletes what has aged since; without a retention nothing goes.
+        write_lines(&hour(2, 13).join("old.jsonl.zst"), b"x");
+        let mut w = EngineLogWriter::new(&root, "run-b");
+        w.append(&env(1, at(14, 0, 0))).unwrap();
+        w.finish().unwrap();
+        assert!(hour(2, 13).join("old.jsonl.zst").exists());
+        let mut w = EngineLogWriter::new(&root, "run-c").with_retention(TimeDelta::days(3));
+        w.append(&env(1, at(13, 0, 0))).unwrap();
+        // Real hours are far enough apart for one deletion to end before the next.
+        if let Some(first) = w.pruning.take() {
+            first.join().unwrap();
+        }
+        assert!(hour(2, 13).join("old.jsonl.zst").exists());
+        w.append(&env(2, at(14, 0, 0))).unwrap();
+        w.finish().unwrap();
+        assert!(!hour(2, 13).join("old.jsonl.zst").exists());
+        assert!(hour(2, 13).join("notes.txt").exists());
     }
 }
