@@ -98,6 +98,21 @@ impl Registry {
         }
     }
 
+    /// The tracked market with this condition id, if any.
+    pub fn get(&self, id: &ConditionId) -> Option<&TrackedMarket> {
+        self.markets.get(id)
+    }
+
+    /// Number of tracked markets.
+    pub fn len(&self) -> usize {
+        self.markets.len()
+    }
+
+    /// Whether no market is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.markets.is_empty()
+    }
+
     /// When a Gamma listing was last accepted and applied.
     pub fn last_success_at(&self) -> Option<DateTime<Utc>> {
         self.last_success_at
