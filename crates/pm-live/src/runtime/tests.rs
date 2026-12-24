@@ -20,7 +20,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
 use super::*;
 use crate::{
-    action::{Horizon, Mark, ResolvedBy},
+    action::{Horizon, Mark, MarkStatus, ResolvedBy, SubjectKind},
     detect::{MeasurementFlag, Tier1Outcome},
     engine::books::Distrust,
     engine_log::LogReader,
@@ -133,12 +133,27 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
     let sink = MemorySink::default();
     let token = CancellationToken::new();
     let clock: SharedClock = Arc::new(pm_core::clock::SystemClock);
+    // Left pending by a run before this one, and due while nothing ran.
+    let overdue = Mark {
+        mark_id: uuid::Uuid::from_u128(1),
+        subject_kind: SubjectKind::Group,
+        subject_id: uuid::Uuid::from_u128(2),
+        condition_id: crate::test_support::condition(7),
+        token_id: yes(7),
+        horizon: Horizon::H1,
+        anchor_at: pm_core::test_util::t(0),
+        due_at: Some(pm_core::test_util::t(3_600_000)),
+    };
     let setup = RunSetup {
         run_id: "r-test".into(),
         mode: RunMode::Shadow,
         config,
         variants: variants.clone(),
         fee_table: table,
+        restored: RestoredMarks {
+            marks: vec![overdue.clone()],
+            markets: vec![],
+        },
     };
     let run = tokio::spawn(run(
         setup,
@@ -257,6 +272,7 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(envelopes.len() as u64, engine.seq());
+    assert_eq!(envelopes[0].event.name(), "marks_restored");
     let engine_like_the_run =
         || Engine::new(engine_config.clone(), "r-test", variants.detectors.clone()).unwrap();
     let mut replay = engine_like_the_run();
@@ -394,16 +410,18 @@ async fn ingest_end_to_end_with_a_decode_error_a_reconnect_and_a_replay() {
         .filter_map(|r| match r {
             Record::MarkTaken {
                 mark_id, result, ..
-            } => Some((*mark_id, result.payout, result.source)),
+            } => Some((*mark_id, result.status, result.payout, result.source)),
             _ => None,
         })
         .collect();
     let paid = (
         marks[4].mark_id,
+        MarkStatus::Ok,
         Some(Price::ZERO),
         Some(ResolvedBy::DataApi),
     );
-    assert_eq!(taken, [paid]);
+    let missed = (overdue.mark_id, MarkStatus::Untrusted, None, None);
+    assert_eq!(taken, [missed, paid]);
     assert!(
         records
             .iter()

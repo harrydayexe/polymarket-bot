@@ -19,19 +19,19 @@ use crate::{
 const SEC: i64 = 1000;
 const HOUR: i64 = 3_600_000;
 
-pub(super) struct Harness {
+pub(crate) struct Harness {
     pub engine: Engine,
 }
 
 /// Detector `d1`.
-pub(super) fn d1() -> Detector {
+pub(crate) fn d1() -> Detector {
     Detector {
         id: "d1".into(),
         tier1: Tier1Config::default(),
     }
 }
 
-pub(super) fn slot() -> ConnSlotId {
+pub(crate) fn slot() -> ConnSlotId {
     ConnSlotId::new("c-0001")
 }
 
@@ -47,8 +47,12 @@ impl Harness {
     }
 
     pub fn with_detectors(config: EngineConfig, detectors: Vec<Detector>) -> Self {
+        Self::of_run("r-test", config, detectors)
+    }
+
+    pub fn of_run(run_id: &str, config: EngineConfig, detectors: Vec<Detector>) -> Self {
         Self {
-            engine: Engine::new(config, "r-test", detectors).unwrap(),
+            engine: Engine::new(config, run_id, detectors).unwrap(),
         }
     }
 
@@ -104,7 +108,7 @@ impl Harness {
     }
 }
 
-pub(super) fn persisted(actions: &[Action]) -> Vec<&Record> {
+pub(crate) fn persisted(actions: &[Action]) -> Vec<&Record> {
     actions
         .iter()
         .filter_map(|a| match a {
@@ -114,7 +118,7 @@ pub(super) fn persisted(actions: &[Action]) -> Vec<&Record> {
         .collect()
 }
 
-pub(super) fn metrics<'a>(actions: &'a [Action], name: &str) -> Vec<&'a Metric> {
+pub(crate) fn metrics<'a>(actions: &'a [Action], name: &str) -> Vec<&'a Metric> {
     persisted(actions)
         .into_iter()
         .filter_map(|r| match r {

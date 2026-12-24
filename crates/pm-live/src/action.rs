@@ -74,7 +74,7 @@ pub enum RegistryHint {
     },
 }
 
-/// A stored row. These are the rows C8 puts in Postgres; until then they go to a JSONL file.
+/// A stored row: a line of the records file, and (part of) a row of a Postgres table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "table", rename_all = "snake_case")]
 pub enum Record {

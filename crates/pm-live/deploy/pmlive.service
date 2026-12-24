@@ -3,8 +3,9 @@
 [Unit]
 Description=Polymarket live paper trading (pmlive)
 Wants=network-online.target time-sync.target
-After=network-online.target time-sync.target
-# Keep restarting however often it fails (e.g. while Gamma is unreachable at startup).
+# postgresql.service only sets the order, if Postgres runs on this machine.
+After=network-online.target time-sync.target postgresql.service
+# Keep restarting however often it fails (e.g. while Gamma or Postgres is unreachable at startup).
 StartLimitIntervalSec=0
 
 [Service]
@@ -13,11 +14,14 @@ User=pmlive
 Group=pmlive
 WorkingDirectory=/var/lib/pmlive
 ExecStart=/usr/local/bin/pmlive run --config /etc/pmlive/pmlive.toml --mode shadow
+# DATABASE_URL, readable by root and pmlive only. Without the file, rows go to the records file
+# alone and a restart loses the pending marks.
+EnvironmentFile=-/etc/pmlive/pmlive.env
 # Logs go to stdout, filtered by RUST_LOG (default info). No colour codes in the journal.
 Environment=NO_COLOR=1
-# A stop waits up to 10 s for tasks, then compresses the open hour of the engine log (up to
-# about 1 GB uncompressed). If it is killed before that ends nothing is lost: the hour just
-# stays uncompressed.
+# A stop waits up to 10 s for tasks and for the last rows to reach Postgres, then compresses
+# the open hour of the engine log (up to about 1 GB uncompressed). If it is killed before that
+# ends nothing is lost: the hour just stays uncompressed.
 KillSignal=SIGTERM
 TimeoutStopSec=120
 Restart=always

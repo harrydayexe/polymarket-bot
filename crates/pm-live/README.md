@@ -8,18 +8,21 @@
 - **Volume:** keeps a rolling 24 h volume for each YES/NO pair, filled in from the Data API when a market is first tracked.
 - **Detection:** trades close together in exchange time form a group. Each group is measured once and checked by every detector in `variants.toml`.
 - **Marks:** a candidate gets book snapshots and five marks on the bought token: 15 minutes, 1 h, 6 h and 24 h after the group closed, and at resolution. A mark that cannot be read when due is stored with a status saying why, and is never filled in later.
+- **Storage:** every result row goes to a JSONL file and, if `DATABASE_URL` is set, to Postgres. A restart takes over the marks still pending in Postgres.
 - **Engine log:** every input the engine consumes is appended to an hourly file, compressed when the hour closes, so that a run can be replayed.
 
 ## Usage
 
 ```sh
 pmlive run [--config PATH] [--mode shadow]
+pmlive import RECORDS.jsonl...
 pmlive markets [--config PATH]
 ```
 
 | Command | Purpose |
 |---|---|
 | `run` | Run until SIGINT or SIGTERM |
+| `import` | Load records files into Postgres; can be repeated |
 | `markets` | Print how many markets the registry would select right now |
 
 `-c, --config` defaults to `./pmlive.toml`. `--mode` defaults to `shadow`; `paper` is refused because the paper broker is not built yet. Logs go to stdout, filtered by `RUST_LOG` (default `info`).
@@ -29,13 +32,15 @@ From the repo root:
 ```sh
 just live build
 just live test
+just live db-up      # a Postgres 16 in Docker for the database tests
+just live test-db    # the database tests, which `test` skips without DATABASE_URL
 just live ci
 just live run run --config config/pmlive.example.toml
 ```
 
 ## Installing on a server
 
-Needs Linux with systemd, a Rust toolchain ([rustup](https://rustup.rs)) and a C compiler (`build-essential` on Debian/Ubuntu).
+Needs Linux with systemd, Postgres (tested with 16), a Rust toolchain ([rustup](https://rustup.rs)) and a C compiler (`build-essential` on Debian/Ubuntu).
 
 ```sh
 # 1. Build and install (from the repo root)
@@ -62,19 +67,30 @@ variants = "/etc/pmlive/variants.toml"
 ```
 
 ```sh
-# 4. Check the config and that Gamma is reachable, as the service user
+# 4. The database. With Postgres on the same server, the service user logs in by its own name
+#    through the local socket (Debian/Ubuntu's default), so there is no password
+sudo apt install postgresql
+sudo -u postgres createuser pmlive
+sudo -u postgres createdb --owner=pmlive pmlive
+echo 'DATABASE_URL="postgres:///pmlive?host=/var/run/postgresql&user=pmlive"' | sudo tee /etc/pmlive/pmlive.env
+sudo chown root:pmlive /etc/pmlive/pmlive.env
+sudo chmod 640 /etc/pmlive/pmlive.env
+
+# 5. Check the config and that Gamma is reachable, as the service user
 sudo -u pmlive pmlive markets --config /etc/pmlive/pmlive.toml
 
-# 5. Start it
+# 6. Start it
 sudo cp crates/pm-live/deploy/pmlive.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now pmlive
 
-# 6. Look at it
+# 7. Look at it
 journalctl -u pmlive -f
 ```
 
 `markets` does not read the fee table or the variants; a wrong path there shows in the log when the service starts.
+
+The connection string belongs in `pmlive.env` only, never in `pmlive.toml`: the config is stored with every run. The tables are created, and brought up to date after an upgrade, when `pmlive` starts. Without `DATABASE_URL` it runs with the records file alone, and a restart then loses the pending marks.
 
 **The clock must be synchronised** (`timedatectl` should say `System clock synchronized: yes`): marks, and the comparison of exchange and receive times, rely on it.
 
@@ -87,7 +103,21 @@ sudo install -m 755 target/release/pmlive /usr/local/bin/pmlive
 sudo systemctl restart pmlive
 ```
 
-**Known limit:** until rows go to Postgres, a restart loses the marks still pending (a candidate's later marks are then never taken), and the 24 h volume baseline has to be fetched again. Restart only when needed, and note the time of any restart.
+After a restart, marks that came due while the process was down are stored as `untrusted`; the rest are taken on time. The 24 h volume baseline has to be fetched again, so detection is incomplete for the first minutes. Restart only when needed.
+
+### From a version without Postgres
+
+Marks still pending are in the records files. Import those before the first run with a database, and that run takes them over:
+
+```sh
+sudo systemctl stop pmlive
+# install the new version, do step 4 above, copy the new pmlive.service, then
+sudo systemctl daemon-reload
+sudo -u pmlive bash -c 'set -a; . /etc/pmlive/pmlive.env; pmlive import /var/lib/pmlive/data/records/*.jsonl'
+sudo systemctl start pmlive
+```
+
+`import` ends with a table of the rows in the files and those of the same runs in Postgres. They should agree, except for `markets` and `resolutions`, which are stored once per market.
 
 Each run writes its own records file, `r-YYYYMMDD-HHMM-xxxx.jsonl` (start time in UTC), so restarts can also be read off the file names. The first row of each (`"table":"run"`) has the run id, code version and config.
 
@@ -106,7 +136,7 @@ Under `data_dir`:
 | Path | Contents |
 |---|---|
 | `engine_log/date=…/hour=…/<run_id>.jsonl(.zst)` | Every input, for replay. Hours older than `engine_log_retention` (default 14 days) are deleted |
-| `records/<run_id>.jsonl` | The results. Never deleted: back these up |
+| `records/<run_id>.jsonl` | The results, also with Postgres. Never deleted: back these up |
 
 Each records line is `{"run_id": …, "record": {"table": …, …}}`. Times are microseconds since the Unix epoch. With `jq`, from a shell that can read the data (`sudo -u pmlive -s`, then `cd /var/lib/pmlive/data`):
 
@@ -124,6 +154,36 @@ jq -r 'select(.record.table == "tier1_eval") | .record.outcome' records/*.jsonl 
 # Marks taken, by status
 jq -r 'select(.record.table == "mark_taken") | .record.status' records/*.jsonl | sort | uniq -c
 ```
+
+## Postgres
+
+Nine tables: `runs`, `markets`, `market_fees`, `print_groups`, `tier1_evals`, `book_snapshots`, `marks`, `resolutions` and `metrics`. [`migrations/0001_m3.up.sql`](migrations/0001_m3.up.sql) describes every column.
+
+```sh
+sudo -u pmlive psql pmlive
+```
+
+```sql
+-- Candidates per day and detector
+SELECT date_trunc('day', g.closed_at) AS day, e.detector_id, count(*)
+FROM tier1_evals e JOIN print_groups g USING (group_id)
+WHERE e.outcome IN ('queued', 'over_upper_bound', 'one_sided_book')
+GROUP BY 1, 2 ORDER BY 1, 2;
+
+-- Marks by horizon and status; none should be pending long after it was due
+SELECT horizon, status, count(*) FROM marks GROUP BY 1, 2 ORDER BY 1, 2;
+SELECT count(*) FROM marks WHERE status = 'pending' AND due_at < now() - interval '1 minute';
+```
+
+If Postgres becomes unreachable, rows wait in memory (up to 65,536) and are stored when it is back. If that fills up, or Postgres refuses a row, `pmlive` stops with an error rather than leave a hole, and systemd starts it again. The records file still has every row, so load the stopped run's file (its name is the `run_id` in the log) once Postgres works:
+
+```sh
+sudo systemctl stop pmlive
+sudo -u pmlive bash -c 'set -a; . /etc/pmlive/pmlive.env; pmlive import /var/lib/pmlive/data/records/<run_id>.jsonl'
+sudo systemctl start pmlive
+```
+
+Back up with `sudo -u pmlive pg_dump --format=custom pmlive > pmlive.dump`. Everything in the database can also be rebuilt from the records files.
 
 ## Disk
 

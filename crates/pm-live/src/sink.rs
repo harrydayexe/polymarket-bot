@@ -1,5 +1,5 @@
-//! Where `Persist` rows go. C8 adds the Postgres writer; until then each run writes its rows to
-//! `<data_dir>/records/<run_id>.jsonl`, one `{"run_id", "record"}` object per line.
+//! Where `Persist` rows go: always to `<data_dir>/records/<run_id>.jsonl`, one
+//! `{"run_id", "record"}` object per line, and to Postgres ([crate::db::PgSink]) if there is one.
 
 use std::{
     fs::{File, OpenOptions},
@@ -8,11 +8,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use serde::Serialize;
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::action::Record;
 
 /// A destination for stored rows.
+#[async_trait]
 pub trait RecordSink: Send {
     /// # Errors
     ///
@@ -23,12 +25,29 @@ pub trait RecordSink: Send {
     ///
     /// If buffered rows cannot be written.
     fn flush(&mut self) -> std::io::Result<()>;
+
+    /// Ends the writing: returns once every row is where it belongs. No row can be written
+    /// after it.
+    ///
+    /// # Errors
+    ///
+    /// If some rows are not.
+    async fn close(&mut self) -> std::io::Result<()> {
+        self.flush()
+    }
 }
 
 #[derive(Serialize)]
 struct Line<'a> {
     run_id: &'a str,
     record: &'a Record,
+}
+
+/// A line of a records file, read back.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StoredLine {
+    pub run_id: String,
+    pub record: Record,
 }
 
 /// Rows as JSON lines in a file.
@@ -61,6 +80,7 @@ impl JsonlSink {
     }
 }
 
+#[async_trait]
 impl RecordSink for JsonlSink {
     fn write(&mut self, record: &Record) -> std::io::Result<()> {
         serde_json::to_writer(
@@ -78,6 +98,33 @@ impl RecordSink for JsonlSink {
     }
 }
 
+/// Rows to a records file and then to a second sink. The file comes first, so that it has every
+/// row the other may turn out to miss.
+pub struct TeeSink {
+    pub file: JsonlSink,
+    pub other: Box<dyn RecordSink>,
+}
+
+#[async_trait]
+impl RecordSink for TeeSink {
+    fn write(&mut self, record: &Record) -> std::io::Result<()> {
+        self.file.write(record)?;
+        self.other.write(record)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        // Both, whatever the first's outcome.
+        let file = self.file.flush();
+        self.other.flush().and(file)
+    }
+
+    async fn close(&mut self) -> std::io::Result<()> {
+        // The file is complete before anything is waited for.
+        let file = self.file.close().await;
+        self.other.close().await.and(file)
+    }
+}
+
 /// Rows kept in memory, for tests and tools. Clones share the rows.
 #[derive(Debug, Clone, Default)]
 pub struct MemorySink(pub Arc<Mutex<Vec<Record>>>);
@@ -88,6 +135,7 @@ impl MemorySink {
     }
 }
 
+#[async_trait]
 impl RecordSink for MemorySink {
     fn write(&mut self, record: &Record) -> std::io::Result<()> {
         self.0

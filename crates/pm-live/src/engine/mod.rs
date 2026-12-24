@@ -30,7 +30,7 @@ use pm_core::{
     invariant::InvariantViolation,
     market::{MarketTokens, TokenAssignment},
     normalize::{NormalisedPrint, RawPrint},
-    units::{Usd, UtcMicros},
+    units::{Shares, Usd, UtcMicros},
 };
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -156,8 +156,13 @@ pub struct Engine {
     next_scan_at: Option<UtcMicros>,
 }
 
-/// More shares than one print can be for.
-const MAX_PRINT_SHARES: i64 = 1_000_000_000_000;
+/// More shares than one print can be for. Without a limit, sums over a group or a day could
+/// overflow, or not fit their columns, whatever the remote side sends.
+const MAX_PRINT_SHARES: i64 = 1_000_000_000;
+
+fn plausible(shares: Shares) -> bool {
+    shares.value() <= Decimal::from(MAX_PRINT_SHARES)
+}
 
 fn delta(duration: std::time::Duration) -> TimeDelta {
     TimeDelta::from_std(duration).unwrap_or(TimeDelta::MAX)
@@ -293,6 +298,9 @@ impl Engine {
             state.last_message_at = Some(now);
         }
         match envelope.event {
+            Event::MarksRestored(restored) => {
+                self.on_marks_restored(restored, now, &mut actions)?
+            }
             Event::WsBook { slot, book } => self.on_book(&slot, &book, now, &mut actions)?,
             Event::WsPriceChange { change, .. } => {
                 self.on_price_change(&change, now, &mut actions)?
@@ -343,7 +351,7 @@ impl Engine {
                 complete,
                 from,
                 until,
-            } => self.on_backfill(&condition, &prints, complete, (from, until), now)?,
+            } => self.on_backfill(&condition, prints, complete, (from, until), now)?,
             Event::Resolutions { rows } => self.on_resolutions(rows, now, &mut actions)?,
             Event::Tick => {}
         }
@@ -354,7 +362,7 @@ impl Engine {
     fn on_backfill(
         &mut self,
         condition: &ConditionId,
-        prints: &[BackfillPrint],
+        mut prints: Vec<BackfillPrint>,
         complete: bool,
         interval: (UtcMicros, UtcMicros),
         now: UtcMicros,
@@ -365,7 +373,14 @@ impl Engine {
             self.counters.add("backfill_untracked", "", 1);
             return Ok(());
         };
-        let counts = volume.merge_backfill(condition, &tokens, prints, complete, interval, now)?;
+        let received = prints.len();
+        prints.retain(|print| plausible(print.size));
+        self.counters.add(
+            "backfill_rows",
+            "implausible",
+            (received - prints.len()) as u64,
+        );
+        let counts = volume.merge_backfill(condition, &tokens, &prints, complete, interval, now)?;
         self.counters.add("backfill_rows", "kept", counts.kept);
         self.counters
             .add("backfill_rows", "seen_live", counts.seen_live);
@@ -467,8 +482,7 @@ impl Engine {
             self.counters.add("trades_not_normalisable", "", 1);
             return Ok(());
         };
-        if print.shares.value() > Decimal::from(MAX_PRINT_SHARES) {
-            // Sums over a group must not overflow whatever the remote side sends.
+        if !plausible(print.shares) {
             self.counters.add("trades_implausible", "", 1);
             return Ok(());
         }
@@ -986,6 +1000,6 @@ fn observation_metric(seen: Observation) -> Action {
 #[cfg(test)]
 mod group_tests;
 #[cfg(test)]
-mod mark_tests;
+pub(crate) mod mark_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -22,6 +22,8 @@ use pm_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::action::Mark;
+
 /// One input to the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -71,6 +73,10 @@ impl Stamped {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
+    /// The marks earlier runs left pending, read from Postgres: the first event of a run that
+    /// has any. They come through the engine log like everything else, so that a replay needs
+    /// no database.
+    MarksRestored(RestoredMarks),
     /// A full order book snapshot.
     WsBook { slot: ConnSlotId, book: BookEvent },
     /// Price level changes, possibly on both tokens of a market.
@@ -190,6 +196,7 @@ impl Event {
     /// A short name for logs and metrics.
     pub fn name(&self) -> &'static str {
         match self {
+            Event::MarksRestored(_) => "marks_restored",
             Event::WsBook { .. } => "ws_book",
             Event::WsPriceChange { .. } => "ws_price_change",
             Event::WsTrade { .. } => "ws_trade",
@@ -265,6 +272,22 @@ pub struct BackfillPrint {
     /// Exchange time, to the second (the Data API's resolution).
     #[serde(with = "micros")]
     pub timestamp: DateTime<Utc>,
+}
+
+/// The marks earlier runs left pending.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoredMarks {
+    pub marks: Vec<Mark>,
+    /// The markets of the resolution marks among them.
+    pub markets: Vec<RestoredMarket>,
+}
+
+/// What a pending resolution mark needs to know of its market, which may have left the universe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoredMarket {
+    pub condition_id: ConditionId,
+    pub tokens: MarketTokens,
+    pub outcome_order: Option<OutcomeOrder>,
 }
 
 /// The resolution state of one market, from Data API `/v2/resolutions`.

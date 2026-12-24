@@ -1,5 +1,8 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
+# Where `db-up` puts Postgres on this machine; not 5432, which another may have.
+db_port := "5433"
+
 # Build the library and the `pmlive` binary
 [default]
 [group("build")]
@@ -24,6 +27,21 @@ doc:
 [unix]
 test *args:
     cargo test --all-features {{ args }}
+
+# Run the database tests, against `DATABASE_URL` or else the Postgres of `db-up`
+[group("test")]
+[unix]
+test-db *args:
+    DATABASE_URL="${DATABASE_URL:-postgres://postgres@127.0.0.1:{{ db_port }}/postgres}" cargo test --all-features --lib db:: {{ args }}
+
+# Start a local Postgres 16 in Docker for the tests (`docker rm --force pmlive-db` removes it)
+[group("test")]
+[unix]
+db-up:
+    docker start pmlive-db 2>/dev/null || docker run --detach --name pmlive-db \
+        --publish 127.0.0.1:{{ db_port }}:5432 --env POSTGRES_HOST_AUTH_METHOD=trust postgres:16
+    timeout 60 bash -c 'until docker exec pmlive-db pg_isready --quiet --username postgres --host 127.0.0.1; do sleep 0.5; done'
+    @echo "Postgres is ready at postgres://postgres@127.0.0.1:{{ db_port }}/postgres"
 
 # Benchmark Tier 1's latency; fails if the p99 reaches 1 ms
 [group("test")]

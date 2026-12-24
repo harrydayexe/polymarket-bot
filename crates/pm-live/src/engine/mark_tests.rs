@@ -11,25 +11,25 @@ use super::tests::{Harness, metrics, persisted, slot};
 use super::*;
 use crate::{
     action::{Horizon, Mark, MarkResult, MarkStatus, ResolvedBy, SubjectKind},
-    event::ResolutionRow,
+    event::{ResolutionRow, RestoredMarket, RestoredMarks},
     test_support::{book, condition, live_market, no, trade, yes},
 };
 
-const MIN: i64 = 60_000;
-const HOUR: i64 = 60 * MIN;
+pub(crate) const MIN: i64 = 60_000;
+pub(crate) const HOUR: i64 = 60 * MIN;
 /// When the candidate trades; its group closes 270 ms later.
 const T0: i64 = 30 * HOUR;
-const CLOSED: i64 = T0 + 270;
+pub(crate) const CLOSED: i64 = T0 + 270;
 
 /// A tick shortly before `at` and one at it, as the 100 ms ticker would send: a jump would read
 /// as the process having been down.
-fn tick(h: &mut Harness, at: i64) -> Vec<Action> {
+pub(crate) fn tick(h: &mut Harness, at: i64) -> Vec<Action> {
     let mut actions = h.feed(at - 100, Event::Tick);
     actions.extend(h.feed(at, Event::Tick));
     actions
 }
 
-fn snapshot(h: &mut Harness, token: &TokenId, bid: &str, ask: Option<&str>, at: i64) {
+pub(crate) fn snapshot(h: &mut Harness, token: &TokenId, bid: &str, ask: Option<&str>, at: i64) {
     let asks: Vec<(&str, &str)> = ask
         .map(|p| vec![(p, "1000"), ("0.99", "1")])
         .unwrap_or_default();
@@ -39,7 +39,7 @@ fn snapshot(h: &mut Harness, token: &TokenId, bid: &str, ask: Option<&str>, at: 
 
 /// Trades that make a candidate of market 1's YES at [T0], if `size` is 1000. Returns what the
 /// group's closing gave.
-fn sweep(h: &mut Harness, size: &str) -> Vec<Action> {
+pub(crate) fn sweep(h: &mut Harness, size: &str) -> Vec<Action> {
     sweep_of(h, 1, &yes(1), size)
 }
 
@@ -62,20 +62,25 @@ fn ready() -> Harness {
 
 fn ready_with(add: Vec<LiveMarket>) -> Harness {
     let mut h = Harness::new();
+    track(&mut h, add, T0 - 2000);
+    h
+}
+
+/// Tracks `add` from `at`, with its connection up a second later.
+pub(crate) fn track(h: &mut Harness, add: Vec<LiveMarket>, at: i64) {
     let tokens: Vec<TokenId> = add
         .iter()
         .flat_map(|m| [m.info.tokens.yes.clone(), m.info.tokens.no.clone()])
         .collect();
     h.feed(
-        T0 - 2000,
+        at,
         Event::RegistryUpdate {
             add,
             remove: vec![],
             changed: vec![],
         },
     );
-    h.up(T0 - 1000, &tokens);
-    h
+    h.up(at + 1000, &tokens);
 }
 
 fn scheduled(actions: &[Action]) -> Vec<&Mark> {
@@ -88,7 +93,7 @@ fn scheduled(actions: &[Action]) -> Vec<&Mark> {
         .collect()
 }
 
-fn taken(actions: &[Action]) -> Vec<(Uuid, UtcMicros, &MarkResult)> {
+pub(crate) fn taken(actions: &[Action]) -> Vec<(Uuid, UtcMicros, &MarkResult)> {
     persisted(actions)
         .into_iter()
         .filter_map(|r| match r {
@@ -155,7 +160,7 @@ fn ws_resolved(n: u8, winner: &str) -> Event {
     }
 }
 
-fn answer(n: u8, status: ResolutionStatus, payouts: &[i64]) -> Event {
+pub(crate) fn answer(n: u8, status: ResolutionStatus, payouts: &[i64]) -> Event {
     Event::Resolutions {
         rows: vec![ResolutionRow {
             condition_id: condition(n),
@@ -523,4 +528,110 @@ fn a_replay_repeats_the_marks() {
             MarkStatus::Ok,
         ]
     );
+}
+
+/// What a database would hold after `actions`: the marks scheduled and not taken.
+fn left_pending(actions: &[Action], market: &LiveMarket) -> RestoredMarks {
+    let done: Vec<Uuid> = taken(actions).iter().map(|(id, _, _)| *id).collect();
+    RestoredMarks {
+        marks: scheduled(actions)
+            .into_iter()
+            .filter(|mark| !done.contains(&mark.mark_id))
+            .cloned()
+            .collect(),
+        markets: vec![RestoredMarket {
+            condition_id: market.info.condition_id.clone(),
+            tokens: market.info.tokens.clone(),
+            outcome_order: market.outcome_order,
+        }],
+    }
+}
+
+/// Stopped at T + 30 min, started again at T + 2 h.
+#[test]
+fn a_restart_takes_over_the_pending_marks() {
+    let mut first = ready();
+    let mut actions = sweep(&mut first, "1000");
+    actions.extend(tick(&mut first, CLOSED + 15 * MIN));
+    actions.extend(first.feed(CLOSED + 30 * MIN, Event::Tick));
+    let mut restored = left_pending(&actions, &live_market(1));
+    assert_eq!(restored.marks.len(), 4);
+    // One whose market is not known: left for another run.
+    let mut stray = restored.marks[3].clone();
+    stray.mark_id = Uuid::from_u128(1);
+    stray.condition_id = condition(9);
+    restored.marks.push(stray);
+
+    let run = |events: &mut dyn FnMut(Envelope)| {
+        let mut h = Harness::of_run("r-next", EngineConfig::default(), vec![super::tests::d1()]);
+        let start = CLOSED + 2 * HOUR;
+        let mut actions = Vec::new();
+        let mut feed = |h: &mut Harness, at: i64, event: Event| {
+            let envelope = h.engine.accept(Stamped::at(t(at), event));
+            events(envelope.clone());
+            actions.extend(h.engine.step(envelope).unwrap());
+        };
+        feed(&mut h, start, Event::MarksRestored(restored.clone()));
+        feed(
+            &mut h,
+            start + 1000,
+            Event::RegistryUpdate {
+                add: vec![live_market(1)],
+                remove: vec![],
+                changed: vec![],
+            },
+        );
+        let tokens = vec![yes(1), no(1)];
+        let up = Event::ConnUp {
+            slot: slot(),
+            tokens,
+            attempt: 1,
+        };
+        feed(&mut h, start + 2000, up);
+        let due = CLOSED + 6 * HOUR;
+        let book = book(&yes(1), &[("0.40", "1")], &[("0.44", "1")], due - 1000);
+        feed(&mut h, due - 1000, Event::WsBook { slot: slot(), book });
+        feed(&mut h, due, Event::Tick);
+        let paid = answer(1, ResolutionStatus::Resolved, &[1_000_000, 0]);
+        feed(&mut h, due + HOUR, paid);
+        (actions, h)
+    };
+    let mut log = Vec::new();
+    let (actions, h) = run(&mut |envelope| log.push(serde_json::to_string(&envelope).unwrap()));
+    assert!(scheduled(&actions).is_empty(), "they are in the database");
+    let results = taken(&actions);
+    let ids: Vec<Uuid> = results.iter().map(|(id, _, _)| *id).collect();
+    let [h1, h6, _, resolution, _] = &restored.marks[..] else {
+        panic!("five marks");
+    };
+    assert_eq!(ids, [h1.mark_id, h6.mark_id, resolution.mark_id]);
+    assert_eq!(
+        (results[0].1, results[0].2.status),
+        (t(CLOSED + 2 * HOUR), MarkStatus::Untrusted),
+        "due while the process was down"
+    );
+    assert_eq!(
+        (results[1].1, results[1].2.mid),
+        (t(CLOSED + 6 * HOUR), price(dec!(0.42))),
+        "on time"
+    );
+    assert_eq!(results[2].2.payout, Some(Price::ONE));
+    assert_eq!(
+        polls(&actions)[0],
+        [condition(1)],
+        "asked about right after the start"
+    );
+    let left: Vec<Horizon> = h.engine.pending_marks().map(|m| m.horizon).collect();
+    assert_eq!(left, [Horizon::H24]);
+
+    // A replay needs the log only.
+    let mut replay = Harness::of_run("r-next", EngineConfig::default(), vec![super::tests::d1()]);
+    let replayed: Vec<Action> = log
+        .iter()
+        .flat_map(|line| {
+            let envelope: Envelope = serde_json::from_str(line).unwrap();
+            replay.engine.step(envelope).unwrap()
+        })
+        .collect();
+    assert_eq!(replayed, actions);
 }

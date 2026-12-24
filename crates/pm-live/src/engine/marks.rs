@@ -33,7 +33,7 @@ use crate::{
         SubjectKind,
     },
     detect::measure::price_of,
-    event::ResolutionRow,
+    event::{ResolutionRow, RestoredMarket, RestoredMarks},
 };
 
 /// Longest time between two events for the books to count as watched throughout. Ticks come
@@ -119,6 +119,45 @@ impl Engine {
             actions.push(Action::Persist(Record::MarkScheduled(mark.clone())));
             let market = self.markets.get(condition);
             let outcomes = market.map(|m| (m.info.tokens.clone(), m.outcome_order));
+            self.watch_mark(mark, outcomes, now, actions)?;
+        }
+        Ok(())
+    }
+
+    /// Takes over the marks an earlier run left pending. Those due since then were missed: the
+    /// process was down.
+    pub(super) fn on_marks_restored(
+        &mut self,
+        RestoredMarks { marks, markets }: RestoredMarks,
+        now: UtcMicros,
+        actions: &mut Vec<Action>,
+    ) -> Result<(), InvariantViolation> {
+        let markets: BTreeMap<ConditionId, RestoredMarket> = markets
+            .into_iter()
+            .map(|market| (market.condition_id.clone(), market))
+            .collect();
+        for mark in marks {
+            if self.marks.pending.contains_key(&mark.mark_id) {
+                self.counters.add("marks_restored", "duplicate", 1);
+                continue;
+            }
+            if mark.due_at.is_some_and(|due| due <= now) {
+                self.counters.add("marks_restored", "overdue", 1);
+                let missed = MarkResult::missed(MarkStatus::Untrusted);
+                self.store_mark(mark.mark_id, missed, now, actions);
+                continue;
+            }
+            let outcomes = markets
+                .get(&mark.condition_id)
+                .filter(|m| m.tokens.yes == mark.token_id || m.tokens.no == mark.token_id)
+                .map(|m| (m.tokens.clone(), m.outcome_order));
+            if mark.due_at.is_none() && outcomes.is_none() {
+                // It stays pending in the database, for a run that finds its market there.
+                tracing::warn!(mark = %mark.mark_id, condition = %mark.condition_id, "a resolution mark's market is not in the database");
+                self.counters.add("marks_restored", "unknown_market", 1);
+                continue;
+            }
+            self.counters.add("marks_restored", "pending", 1);
             self.watch_mark(mark, outcomes, now, actions)?;
         }
         Ok(())

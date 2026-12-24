@@ -15,9 +15,11 @@ use pm_core::{
 use pm_live::{
     action::RunMode,
     config::Config,
+    db::{self, Db, PgSink, import::import},
+    event::RestoredMarks,
     ingest::registry::{GammaSource, MarketSource},
     runtime::{self, RunSetup, Sources},
-    sink::JsonlSink,
+    sink::{JsonlSink, RecordSink, TeeSink},
     variants::Variants,
 };
 use tokio_util::sync::CancellationToken;
@@ -38,6 +40,12 @@ enum Command {
         config: PathBuf,
         #[arg(long, value_enum, default_value_t = RunMode::Shadow)]
         mode: RunMode,
+    },
+    /// Loads records files (`<data_dir>/records/*.jsonl`) into the Postgres of `DATABASE_URL`,
+    /// in the order their runs started. Can be repeated. Stop `pmlive run` first.
+    Import {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Prints how many markets the registry would select right now.
     Markets {
@@ -94,6 +102,29 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Import { files } => {
+            let url = db::url_from_env().with_context(|| format!("{} is not set", db::URL_VAR))?;
+            let db = Db::open(&url).await?;
+            let imported = import(&db, &files).await?;
+            println!("runs: {}", imported.run_ids.join(", "));
+            println!("{:<16}{:>12}{:>14}", "", "in the files", "in Postgres");
+            for count in &imported.counts {
+                println!(
+                    "{:<16}{:>12}{:>14}",
+                    count.rows, count.in_files, count.in_database
+                );
+            }
+            println!(
+                "(markets and resolutions are stored once per market, whichever run saw them)"
+            );
+            if imported.unknown_marks > 0 {
+                bail!(
+                    "{} mark results are for marks of runs not in Postgres: import those runs' files too, then these again",
+                    imported.unknown_marks
+                );
+            }
+            Ok(())
+        }
         Command::Run { config, mode } => {
             if mode == RunMode::Paper {
                 bail!("paper mode needs the paper broker (C7), which is not built yet");
@@ -111,13 +142,37 @@ async fn main() -> Result<()> {
                 clock.now().format("%Y%m%d-%H%M"),
                 SystemRandom.random_id(4)
             );
-            // Before the records file: while Gamma is unreachable, the supervisor restarts this
-            // every few seconds, and each attempt would leave an empty one.
+            // Before the records file: while Gamma or Postgres is unreachable, the supervisor
+            // restarts this every few seconds, and each attempt would leave an empty one.
             let markets =
                 GammaSource::connect(clients.meta.gamma().clone(), &config.ingest).await?;
-            let sink = JsonlSink::create(&config.run.data_dir, &run_id)
+            let db = match db::url_from_env() {
+                Some(url) => Some(Db::open(&url).await?),
+                None => {
+                    tracing::warn!(
+                        "{} is not set: rows go to the records file only, and a restart loses pending marks",
+                        db::URL_VAR
+                    );
+                    None
+                }
+            };
+            let restored = match &db {
+                Some(db) => db
+                    .pending_marks()
+                    .await
+                    .context("reading the pending marks")?,
+                None => RestoredMarks::default(),
+            };
+            let file = JsonlSink::create(&config.run.data_dir, &run_id)
                 .context("creating the records file")?;
-            tracing::info!(run_id, records = %sink.path().display(), "starting in shadow mode");
+            tracing::info!(run_id, records = %file.path().display(), postgres = db.is_some(), "starting in shadow mode");
+            let sink: Box<dyn RecordSink> = match db {
+                Some(db) => Box::new(TeeSink {
+                    file,
+                    other: Box::new(PgSink::start(db, &run_id)),
+                }),
+                None => Box::new(file),
+            };
             let sources = Sources {
                 markets: Arc::new(markets),
                 clob: Arc::new(clients.meta.clob().clone()),
@@ -131,8 +186,9 @@ async fn main() -> Result<()> {
                 config: Arc::new(config),
                 variants,
                 fee_table,
+                restored,
             };
-            let outcome = runtime::run(setup, clock, sources, Box::new(sink), token).await?;
+            let outcome = runtime::run(setup, clock, sources, sink, token).await?;
             tracing::info!(
                 files = outcome.log_files.len(),
                 envelopes = outcome.engine.seq(),

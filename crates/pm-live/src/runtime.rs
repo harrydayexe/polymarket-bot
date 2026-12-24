@@ -38,7 +38,7 @@ use crate::{
     config::Config,
     engine::Engine,
     engine_log::EngineLogWriter,
-    event::{Event, Stamped},
+    event::{Event, RestoredMarks, Stamped},
     ingest::{
         backfill::{BackfillRequest, backfill_task},
         registry::{ClobFees, MarketSource, RegistryState, registry_task},
@@ -73,6 +73,8 @@ pub struct RunSetup {
     pub config: Arc<Config>,
     pub variants: Variants,
     pub fee_table: FeeTable,
+    /// What earlier runs left pending; empty without a database.
+    pub restored: RestoredMarks,
 }
 
 impl RunSetup {
@@ -265,6 +267,7 @@ pub async fn run(
         config,
         variants,
         fee_table,
+        restored,
         ..
     } = setup;
     let mut engine = Engine::new(config.engine.clone(), &run_id, variants.detectors)
@@ -275,6 +278,13 @@ pub async fn run(
     let (polls_tx, polls) = mpsc::unbounded_channel();
     let tracker = TaskTracker::new();
     let failed = Arc::new(AtomicBool::new(false));
+    if !restored.marks.is_empty() {
+        tracing::info!(marks = restored.marks.len(), "taking over pending marks");
+        // Before any task can send: it is the first event.
+        events_tx
+            .try_send(Stamped::at(clock.now(), Event::MarksRestored(restored)))
+            .context("could not queue the pending marks")?;
+    }
 
     tracker.spawn(supervise(
         "registry",
@@ -409,15 +419,27 @@ pub async fn run(
     // Tasks blocked on a full queue see it closed and stop.
     drop(events);
     tracker.close();
-    if time::timeout(SHUTDOWN_LIMIT, tracker.wait()).await.is_err() {
+    let deadline = time::Instant::now() + SHUTDOWN_LIMIT;
+    let (stopped, records) = tokio::join!(
+        time::timeout_at(deadline, tracker.wait()),
+        time::timeout_at(deadline, executor.sink.close()),
+    );
+    if stopped.is_err() {
         tracing::warn!("tasks did not stop in time");
     }
-    // Both, whatever the other's outcome: a failed records flush must not leave the open
+    // Both, whatever the other's outcome: a failure to store records must not leave the open
     // hour uncompressed or abandon compressions in flight.
-    let records = executor.sink.flush().context("could not flush records");
+    let records = records
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "not every row was stored in time; the records file has them all: `pmlive import` it"
+            )
+        })
+        .and_then(|closed| closed.context("could not store the last records"));
     let log_files = log.finish().context("could not finish the engine log")?;
-    records?;
+    // The first failure is the cause of any later one.
     outcome?;
+    records?;
     if failed.load(Ordering::SeqCst) {
         bail!("a task failed");
     }
